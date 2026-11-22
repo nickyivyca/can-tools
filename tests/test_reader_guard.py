@@ -199,6 +199,7 @@ def test_record_round_trips_through_json():
     for k in ("passive", "warning", "frame"):
         R.screen(pcan_bus([]), F[k], rec)
     rec.record(R.MissedFrames("frames lost", "x"))
+    rec.extra = {"stamp_check": "ok", "n": 3}
     back = R.ReaderRecord.from_dict(json.loads(json.dumps(rec.as_dict())))
     for k in R.ReaderRecord.FIELDS:
         assert getattr(back, k) == getattr(rec, k), (k, getattr(back, k), getattr(rec, k))
@@ -296,6 +297,25 @@ def test_guarded_reader_records_a_raise_and_a_hang():
         raise AssertionError("an unknown on_missed taken")
 
 
+def test_guarded_reader_drains_after_stop_unless_told_not_to_and_runs_end_extra():
+    F = frames()
+    r = R.GuardedReader("kv", pcan_bus([F["frame"]] * 7, zero_only=True), read_s=0.01,
+                        end_extra=lambda b: {"stamp_check": "ok", "left": len(b.left)}).start()
+    time.sleep(0.05)
+    r.stop()
+    assert r.join(2.0) and len(r.rows_kept) == 7 and r.record.error is None, (len(r.rows_kept), r.record)
+    assert r.record.extra == {"stamp_check": "ok", "left": 0}, r.record.extra
+    r2 = R.GuardedReader("kv", pcan_bus([F["frame"]] * 7, zero_only=True), read_s=0.01, drain=False).start()
+    time.sleep(0.05)
+    r2.stop()
+    assert r2.join(2.0) and r2.rows_kept == [] and r2.record.extra is None and r2.record.error is None
+    r3 = R.GuardedReader("kv", pcan_bus([F["frame"]]), read_s=0.01,
+                         end_extra=lambda b: raises(OSError("stamp_stats unreadable"))()).start()
+    time.sleep(0.05)
+    r3.stop()
+    assert r3.join(2.0) and len(r3.rows_kept) == 1 and r3.record.error == "OSError: stamp_stats unreadable"
+
+
 # ------------------------------------------------------------------ ForkedReader
 
 def _forked(bus, run_s=0.15, join_s=3.0, **kw):
@@ -328,6 +348,36 @@ def test_forked_reader_drains_after_stop():
     F = frames()
     r, ended = _forked(pcan_bus([F["frame"]] * 7, zero_only=True), run_s=0.08)
     assert ended and len(r.rows_kept) == 7 and r.record.error is None, (len(r.rows_kept), r.record)
+
+
+def test_forked_reader_extract_end_extra_and_no_drain():
+    F = frames()
+    r, ended = _forked(pcan_bus([F["frame"], F["ext"]]),
+                       extract=lambda m: {"hw_timestamp": m.timestamp + 100.0, "receipt": 1.5, "pid": os.getpid()},
+                       end_extra=lambda b: {"stamp_check": "ok", "pid": os.getpid()})
+    assert ended and len(r.rows_kept) == 2 and r.record.error is None, r.record
+    a, b = r.rows_kept
+    assert (a.hw_timestamp, a.receipt, b.hw_timestamp) == (112.5, 1.5, 113.0), (a.hw_timestamp, b.hw_timestamp)
+    assert a.pid == r.info["pid"] != os.getpid(), "extract ran in the child"
+    assert r.record.extra == {"stamp_check": "ok", "pid": r.info["pid"]}, r.record.extra
+    r2, ended2 = _forked(pcan_bus([F["frame"]]), extract=lambda m: (m.timestamp,))
+    assert ended2 and r2.rows_kept == [] and r2.record.exc_type == "ReaderGuardError", r2.record
+    assert "not a dict" in r2.record.error
+    r3, ended3 = _forked(pcan_bus([F["frame"]] * 7, zero_only=True), run_s=0.08, drain=False)
+    assert ended3 and r3.rows_kept == [] and r3.record.error is None, (len(r3.rows_kept), r3.record)
+    assert not hasattr(R.message_of(R.row_of(F["frame"])), "hw_timestamp"), "no extract: no attribute added"
+
+
+def test_forked_reader_keeps_an_error_the_parent_had_taking_a_row():
+    F = frames()
+
+    def full(m):
+        raise ValueError("the caller's list is full")
+    r = R.ForkedReader("pcan witness", pcan_bus([F["frame"]] * 3), on_row=full, read_s=0.01, batch_s=0.02).start()
+    time.sleep(0.1)
+    r.stop()
+    assert r.join(3.0), "the pipe is read on, the end comes"
+    assert r.record.error == "ValueError: the caller's list is full" and r.record.rows == 3, r.record
 
 
 def test_forked_reader_records_missed_frames_and_a_base_exception():
@@ -403,24 +453,35 @@ MUTANTS = [
      '        if False:\n            self.record.record(ReaderHung'),
     ("reader_guard", '            if m is None and stopping:\n                break',
      '            if stopping:\n                break'),
-    ("reader_guard", '    except BaseException as exc:                # noqa: BLE001  kept and sent',
-     '    except Exception as exc:                # noqa: BLE001  kept and sent'),
-    ("reader_guard", '        if batch:\n            conn.send(("rows", batch))\n        conn.send',
-     '        if False:\n            conn.send(("rows", batch))\n        conn.send'),
+    ("reader_guard", '              tick=tick, catch=BaseException)', '              tick=tick, catch=Exception)'),
+    ("reader_guard", '        if st["batch"]:\n            conn.send(("rows", st["batch"]))\n        conn.send',
+     '        if False:\n            conn.send(("rows", st["batch"]))\n        conn.send'),
     ("reader_guard", '                if not self._ended:\n                    self.record.record(ReaderLost',
      '                if False:\n                    self.record.record(ReaderLost'),
-    ("reader_guard", '                self.record = ReaderRecord.from_dict(body)\n',
-     '                pass\n'),
+    ("reader_guard", '                self.record = child\n', '                pass\n'),
     ("reader_guard", '            self._proc.kill()\n', '            pass\n'),
     ("reader_guard", '        for k in cls.FIELDS[1:]:', '        for k in cls.FIELDS[2:]:'),
     ("reader_guard", '        if "fork" not in multiprocessing.get_all_start_methods():',
      '        if False:'),
     ("reader_guard", '    if on_missed not in ON_MISSED:\n        raise ReaderGuardError(f"on_missed {on_missed!r}',
      '    if False:\n        raise ReaderGuardError(f"on_missed {on_missed!r}'),
-    ("reader_guard", '    return (msg.timestamp, msg.arbitration_id, bytes(msg.data), bool(msg.is_error_frame), '
-                     'bool(msg.is_extended_id),\n            bool(msg.is_rx), msg.channel)',
-     '    return (msg.timestamp, msg.arbitration_id, bytes(msg.data), bool(msg.is_error_frame), '
-     'bool(msg.is_extended_id),\n            True, msg.channel)'),
+    ("reader_guard", 'bool(msg.is_rx), msg.channel)', 'True, msg.channel)'),
+    ("reader_guard", '            if stopping and not drain:\n                break', '            if stopping:\n                break'),
+    ("reader_guard", '            if stopping and not drain:\n                break', '            if False:\n                break'),
+    ("reader_guard", '            rec.extra = end_extra(bus)', '            end_extra(bus)'),
+    ("reader_guard", '        except catch as exc:                    # noqa: BLE001\n            rec.record(exc)',
+     '        except catch as exc:                    # noqa: BLE001\n            pass'),
+    ("reader_guard", '            setattr(m, k, v)', '            pass'),
+    ("reader_guard", '    if not isinstance(extra, dict):', '    if False:'),
+    ("reader_guard", '    return row + (extra,)', '    return row'),
+    ("reader_guard", 'st["batch"].append(row_of(m, extract))', 'st["batch"].append(row_of(m))'),
+    ("reader_guard", 'self.on_missed, self.drain, self.extract,', 'self.on_missed, True, self.extract,'),
+    ("reader_guard", 'drain=self.drain, end_extra=self.end_extra)', 'drain=True, end_extra=self.end_extra)'),
+    ("reader_guard", '"rows", "extra")', '"rows")'),
+    ("reader_guard", '                if child.error is None and self.record.error is not None:',
+     '                if False:'),
+    ("reader_guard", '                except Exception as exc:         # noqa: BLE001  a row the parent could not take: recorded, read on\n                    self.record.record(exc)',
+     '                except Exception as exc:         # noqa: BLE001  a row the parent could not take: recorded, read on\n                    pass'),
 ]
 
 
