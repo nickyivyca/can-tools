@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import errno
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -480,3 +481,125 @@ def send_waiting(bus, msg, wait_s: float, sleep=None, clock=None) -> float:
                 raise
             sleep(pause)
             pause = min(pause * 2, 0.005)
+
+
+# --------------------------------------------------------------------------- the send pacer
+# The charge-interposer reviewer's request under the shared-first rule, approved by both ESP reviewers 2026-11-21
+# (reverse-it tools/plans/canbench-shared-bench-helpers.md): the four gen-inhibit replay loops' and the interposer's
+# bench_pacer's schedule, without their verdicts.
+
+PACE_WAITS = ("hybrid", "spin", "yield")
+
+
+@dataclass
+class PaceResult:
+    """What :func:`pace` did. ``sent`` / ``failed``: sends that returned / raised one of ``catch``.
+    ``start_lag_s``: the first frame's lag, ``max_lag_s`` the largest (each from its due time to the call of
+    ``send``; None when nothing was sent). ``max_send_s``: the longest time inside ``send``. ``catchup``: frames
+    already due when the previous send returned, so sent with no wait. ``elapsed_s``: from ``t0`` to the end.
+    ``first_error`` and ``errors`` (the first ``errors_kept``): ``{"index", "offset_s", "t" (host time.time()),
+    "error" ("Type: text")}``. ``ended``: ``"end"`` (the schedule ran out), ``"stop"`` (the stop event), ``"until"``
+    (the next offset was past ``until_s``) or ``"error"`` (``stop_on_error``)."""
+    sent: int = 0
+    failed: int = 0
+    start_lag_s: Optional[float] = None
+    max_lag_s: Optional[float] = None
+    max_send_s: float = 0.0
+    catchup: int = 0
+    elapsed_s: float = 0.0
+    first_error: Optional[dict] = None
+    errors: list = field(default_factory=list)
+    ended: str = "end"
+
+
+def _wait_until(due: float, wait: str, spin_s: float, clock, sleep) -> None:
+    if wait != "spin":
+        left = due - clock()
+        if left > spin_s:
+            sleep(left - spin_s)
+    if wait == "yield":
+        while clock() < due:
+            sleep(0)                                # releases the GIL to the process's other threads
+    else:
+        while clock() < due:
+            pass
+
+
+def pace(schedule, send, *, t0: Optional[float] = None, wait: str = "hybrid", spin_s: float = 0.002, stop=None,
+         until_s: Optional[float] = None, catch=(Exception,), stop_on_error: bool = False, errors_kept: int = 50,
+         clock=time.perf_counter, sleep=time.sleep) -> PaceResult:
+    """Call ``send(item)`` for each ``(offset_s, item)`` of ``schedule`` at ``t0 + offset_s`` (``t0``: the clock when
+    called, by default). The schedule is absolute and never reset: a late frame is sent at once and the time lost is
+    owed, never moved onto the frames after it.
+
+    ``wait``: ``"hybrid"`` sleeps until ``spin_s`` before the due time, then spins (the gen-inhibit sleep pacers and
+    the interposer's); ``"spin"`` only spins (e4); ``"yield"`` is hybrid with ``sleep(0)`` in the spin, releasing the
+    GIL, for a pacer sharing its process with a reader thread (gen-inhibit, 2026-11-19: a thread witness beside a
+    continuous spin read 1.3-30 % of the frames). Stops at the schedule's end, on ``stop`` (an Event, checked before
+    each frame) or before the first frame whose offset is past ``until_s``. Exceptions in ``catch`` are counted and
+    kept (:class:`PaceResult`); with ``stop_on_error`` the first ends the run; any other propagates. ``send`` is the
+    caller's own (``bus.send``, :func:`send_waiting`, ``EchoWatch.send``): nothing here touches CAN, and no verdict
+    is made here."""
+    if wait not in PACE_WAITS:
+        raise ValueError(f"pace: wait={wait!r}; one of {', '.join(PACE_WAITS)}")
+    start = clock() if t0 is None else t0
+    res = PaceResult()
+    prev_return = None
+    for i, (off, item) in enumerate(schedule):
+        if stop is not None and stop.is_set():
+            res.ended = "stop"
+            break
+        if until_s is not None and off > until_s:
+            res.ended = "until"
+            break
+        due = start + off
+        if prev_return is not None and prev_return >= due:
+            res.catchup += 1
+        _wait_until(due, wait, spin_s, clock, sleep)
+        t_call = clock()
+        lag = t_call - due
+        if res.start_lag_s is None:
+            res.start_lag_s = lag
+        if res.max_lag_s is None or lag > res.max_lag_s:
+            res.max_lag_s = lag
+        try:
+            send(item)
+        except catch as e:
+            t_ret = clock()
+            res.failed += 1
+            rec = {"index": i, "offset_s": off, "t": time.time(), "error": f"{type(e).__name__}: {e}"}
+            if res.first_error is None:
+                res.first_error = rec
+            if len(res.errors) < errors_kept:
+                res.errors.append(rec)
+            if stop_on_error:
+                res.max_send_s = max(res.max_send_s, t_ret - t_call)
+                res.ended = "error"
+                break
+        else:
+            t_ret = clock()
+            res.sent += 1
+        res.max_send_s = max(res.max_send_s, t_ret - t_call)
+        prev_return = t_ret
+    res.elapsed_s = clock() - start
+    return res
+
+
+def looped(frames, span_s: float):
+    """``frames`` (a list of ``(offset_s, item)``) again and again, each pass's offsets ``span_s`` later than the
+    last's (gen-inhibit skip_method's and lowid's ``base += span``). Never ends: give :func:`pace` ``until_s`` or
+    ``stop``."""
+    frames = list(frames)
+    if not frames:
+        raise ValueError("looped: no frames")
+    if not span_s > 0:
+        raise ValueError(f"looped: span_s={span_s!r} must be > 0")
+    return _looped(frames, span_s)                  # checked when called, not at the first next()
+
+
+def _looped(frames, span_s):
+    base = 0.0
+    while True:
+        for off, item in frames:
+            yield base + off, item
+        base += span_s

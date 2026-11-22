@@ -158,6 +158,15 @@ and raises `EchoMissing` once the oldest pending send is older than the caller's
 an own echo (`.inner` for the classifier); `open_for_echoes(role, bitrate)` is `open_bench` with own messages on
 and rx error frames off, for a SocketCAN role only. The bound's meaning (a stall, VOID) stays in each project.
 
+**`canbench.replay.pace`, the send pacer** (same request and approval): `pace(schedule, send, t0=, wait=, spin_s=,
+stop=, until_s=, catch=, stop_on_error=, errors_kept=)` calls the caller's `send(item)` for each `(offset_s, item)`
+at `t0 + offset_s` on an absolute schedule that is never reset (a late frame goes at once, the time is owed);
+`wait` is `"hybrid"` (sleep to `spin_s` before, then spin), `"spin"`, or `"yield"` (hybrid with `sleep(0)` in the
+spin, releasing the GIL to a reader thread in the same process). `PaceResult`: `sent`, `failed`, `start_lag_s`,
+`max_lag_s` (due time to the call of `send`), `max_send_s`, `catchup` (frames already due when the previous send
+returned), `elapsed_s`, `first_error` / `errors`, `ended`. `looped(frames, span_s)` repeats a slice with the offset
+growing. No CAN is touched and no verdict made.
+
 `<interface>:serial:<s>` also names the backend. On Linux an Innomaker is either on
 the kernel's gs_usb driver (SocketCAN) or on libusb (python-can `gs_usb`), with the
 same serial: `serial:<s>` matches it on whichever it is on, `socketcan:serial:<s>`
@@ -213,7 +222,7 @@ canbench/
   trcwriter.py   TRC 2.1 writer keeping error (ER/ST/EC + EV), remote and CAN FD frames; $STARTTIME UTC,
                  plus `Start time (UTC)` / `Start time (local)` comment lines (owner ruling 2026-11-13)
   logio.py       log read/write: content-detected reading, candump writing (.trc: trcwriter); capture_start (a capture's start, utc or local basis, from its format's parser)
-  replay.py      loading a capture for replay: _T segments chained on their capture starts (any format that states one; utc and local not mixed), buses by anchors, what is not sent; per-bus send failures (SendStats), the wait on a full SocketCAN queue (send_waiting, ENOBUFS)
+  replay.py      loading a capture for replay: _T segments chained on their capture starts (any format that states one; utc and local not mixed), buses by anchors, what is not sent; per-bus send failures (SendStats), the wait on a full SocketCAN queue (send_waiting, ENOBUFS); the send pacer (pace, PaceResult, looped; 2026-11-21)
   parsers/       stdlib log readers (BUSMASTER, candump, TRC 1.0-2.1, ASC, SavvyCAN); parsers.md
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
