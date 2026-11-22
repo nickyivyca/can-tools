@@ -133,6 +133,18 @@ which `canbench.errors.lost_frames(msg)` tests; `canbench_busoff_reset=False` pa
 RESTARTED, CNT alone), every error frame elsewhere. `canbench.bench_scan` is the adapter-open scan a project runs on its own tree from its own
 test (`scan_paths`, `py_files`, `self_check`).
 
+**`canbench.reader_guard`, the reader guard and the screen** (the charge-interposer reviewer's request under the
+shared-first rule, approved by both ESP reviewers 2026-11-21): `screen(bus, msg, rec, on_missed="stop")` keeps a data
+frame and an error frame `bus_error` counts, raises `MissedFrames` on an error frame `missed(msg)` names ("frames
+lost", "bus-off", "a restart after bus-off"; `on_missed="mark"` keeps it and notes the reason), and counts any other
+error frame as a state row (the first 256 logged with their perf time). `ReaderRecord` keeps the first exception
+only (`"Type: text"`, its type, host and perf time), the first missed-frames reason, the state rows and the rows
+kept, with `as_dict()` / `from_dict()`. `guard(rec, stop, step)` runs a step until stop, recording the first raise.
+`GuardedReader` is a reader thread (a thread that outlives `join(timeout)` is recorded as `ReaderHung`, not killed);
+`ForkedReader` is the same reader in a fork child (POSIX), rows batched over a one-way pipe, the bus read to an
+empty read after stop, the record shipped at the end, a child that outlives `join(timeout)` killed (`ReaderHung`),
+a pipe closed before the end recorded (`ReaderLost`). No VOID lines or verdicts: those stay in each project.
+
 `<interface>:serial:<s>` also names the backend. On Linux an Innomaker is either on
 the kernel's gs_usb driver (SocketCAN) or on libusb (python-can `gs_usb`), with the
 same serial: `serial:<s>` matches it on whichever it is on, `socketcan:serial:<s>`
@@ -177,6 +189,8 @@ canbench/
   bench_layer.py the bench-role layer: guard, canctl link/mode with read-back, open_bench (restore as found),
                  pick refusals, bus-error classifier (2026-11-19)
   bench_scan.py  the adapter-open scan a project runs on its own tree (2026-11-19)
+  reader_guard.py  the screen (missed frames, state rows), the reader record, guard, GuardedReader and
+                 ForkedReader (a reader in a fork child) (2026-11-21)
   live/socketcan_hw.py  opt-in SocketCAN bus (SocketcanHwBus) with SO_TIMESTAMPING: each frame keeps the host
                  receive stamp (msg.timestamp) and the adapter's raw hardware stamp (msg.hw_timestamp), all
                  error classes passed; a per-open check (bus.stamp_check) that the hardware stamps are nonzero,
