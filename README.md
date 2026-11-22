@@ -140,10 +140,23 @@ lost", "bus-off", "a restart after bus-off"; `on_missed="mark"` keeps it and not
 error frame as a state row (the first 256 logged with their perf time). `ReaderRecord` keeps the first exception
 only (`"Type: text"`, its type, host and perf time), the first missed-frames reason, the state rows and the rows
 kept, with `as_dict()` / `from_dict()`. `guard(rec, stop, step)` runs a step until stop, recording the first raise.
-`GuardedReader` is a reader thread (a thread that outlives `join(timeout)` is recorded as `ReaderHung`, not killed);
-`ForkedReader` is the same reader in a fork child (POSIX), rows batched over a one-way pipe, the bus read to an
-empty read after stop, the record shipped at the end, a child that outlives `join(timeout)` killed (`ReaderHung`),
-a pipe closed before the end recorded (`ReaderLost`). No VOID lines or verdicts: those stay in each project.
+Both readers run `read_loop`: with `drain=True` (the default) they read on after stop until a read comes back empty,
+so frames queued at stop are read (a bus that never goes quiet keeps a draining reader reading until its join
+timeout), and an `end_extra(bus)` hook's value lands in `record.extra`. `GuardedReader` is a reader thread (a thread
+that outlives `join(timeout)` is recorded as `ReaderHung`, not killed); `ForkedReader` is the same reader in a fork
+child (POSIX), rows batched over a one-way pipe and rebuilt as `can.Message` (`RowMessage`) in the parent, an
+`extract(msg)` hook's dict set as attributes on each (a project's per-frame stamps), the record shipped at the end,
+a child that outlives `join(timeout)` killed (`ReaderHung`), a pipe closed before the end recorded (`ReaderLost`).
+No VOID lines or verdicts: those stay in each project.
+
+**`canbench.echo_watch`, own-echo accounting on a SocketCAN bus** (same request and approval): `EchoWatch(bus,
+bound_s)` notes each send before `bus.send` and times it when `send` returns, reads what is waiting after every send
+(refused ones too), matches own echoes in order by id, extended flag and data, hands everything else to `on_rx`,
+and raises `EchoMissing` once the oldest pending send is older than the caller's bound (not while `suspended`;
+`rebase(t)` when the ACK is back). A send refused with ENOBUFS raises `SendRefused`, not retried and not pending.
+`finish(forgive, excuse)` waits out the last echoes. `EchoWatchedBus` is a bus whose `recv` returns only what is not
+an own echo (`.inner` for the classifier); `open_for_echoes(role, bitrate)` is `open_bench` with own messages on
+and rx error frames off, for a SocketCAN role only. The bound's meaning (a stall, VOID) stays in each project.
 
 `<interface>:serial:<s>` also names the backend. On Linux an Innomaker is either on
 the kernel's gs_usb driver (SocketCAN) or on libusb (python-can `gs_usb`), with the
@@ -191,6 +204,7 @@ canbench/
   bench_scan.py  the adapter-open scan a project runs on its own tree (2026-11-19)
   reader_guard.py  the screen (missed frames, state rows), the reader record, guard, GuardedReader and
                  ForkedReader (a reader in a fork child) (2026-11-21)
+  echo_watch.py  own-echo accounting on a SocketCAN bus: EchoWatch, EchoWatchedBus, open_for_echoes (2026-11-21)
   live/socketcan_hw.py  opt-in SocketCAN bus (SocketcanHwBus) with SO_TIMESTAMPING: each frame keeps the host
                  receive stamp (msg.timestamp) and the adapter's raw hardware stamp (msg.hw_timestamp), all
                  error classes passed; a per-open check (bus.stamp_check) that the hardware stamps are nonzero,
