@@ -154,7 +154,7 @@ bound_s)` notes each send before `bus.send` and times it when `send` returns, re
 (refused ones too), matches own echoes in order by id, extended flag and data, hands everything else to `on_rx`,
 and raises `EchoMissing` once the oldest pending send is older than the caller's bound (not while `suspended`;
 `rebase(t)` when the ACK is back). A send refused with ENOBUFS raises `SendRefused`, not retried and not pending.
-`finish(forgive, excuse)` waits out the last echoes. `EchoWatchedBus` is a bus whose `recv` returns only what is not
+`finish(forgive, excuse)` waits out the last echoes. `read_after_send=False` (the interposer reviewer, 2026-11-23) is for a driver whose own thread reads the bus: the watch never reads, the reader hands each frame to `saw(msg)` (True for an own echo, matched; no `on_rx`, no bound) and calls `check()` itself, and `finish` waits for those calls, checking the bound every 5 ms (`finish(read=...)` overrides). `EchoWatchedBus` is a bus whose `recv` returns only what is not
 an own echo (`.inner` for the classifier); `open_for_echoes(role, bitrate)` is `open_bench` with own messages on
 and rx error frames off, for a SocketCAN role only. The bound's meaning (a stall, VOID) stays in each project.
 

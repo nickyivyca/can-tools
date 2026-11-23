@@ -14,6 +14,10 @@ passes its ``STALL_S``), and what a missing echo means stays in each project.
   matching no send is counted in ``stray``. It raises :class:`EchoMissing` once the oldest pending send is older than
   ``bound_s``, unless ``suspended`` (a window where no ACK is expected; ``rebase(t)`` when the ACK is back, so
   pending ages count from then). ``finish(forgive, excuse)`` reads until every send is echoed.
+  ``read_after_send=False`` (the interposer reviewer, 2026-11-23: a driver whose own thread reads the bus): the
+  watch never reads; ``send`` does no read after it, the caller's reader hands each frame it reads to ``saw(msg)``
+  (True for an own echo, matched), calls ``check()`` for the bound from its own loop, and ``finish`` waits for those
+  ``saw`` calls, checking the bound every 5 ms, so a reader still running never loses a frame to it.
 * :class:`EchoWatchedBus` -- a bus whose ``send`` goes through an :class:`EchoWatch` and whose ``recv`` returns only
   what is not an own echo; ``.inner`` is the python-can bus (the one :func:`bench_layer.bus_error` classifies on).
 * :func:`open_for_echoes` -- :func:`bench_layer.open_bench` with ``receive_own_messages=True`` and
@@ -82,10 +86,13 @@ class EchoWatch:
     ``.calls`` counts sends that returned, ``.echoed`` sends whose echo was read, ``.stray`` echoes matching no send;
     ``.pending`` holds ``[t send returned (None until it has), key]`` in send order; ``.echo_times`` the time each echo
     was read. ``on_echo(key, t_sent, t_echo)`` is called for each echo matched. One thread may send while another
-    polls."""
+    polls or calls :meth:`saw`. ``read_after_send=False``: the watch never reads the bus (see the module doc);
+    ``sleep`` is what ``finish`` waits with then."""
 
-    def __init__(self, bus, bound_s: float, on_rx=None, on_echo=None, clock=time.perf_counter):
+    def __init__(self, bus, bound_s: float, on_rx=None, on_echo=None, clock=time.perf_counter,
+                 read_after_send: bool = True, sleep=time.sleep):
         self.bus, self.bound_s, self.on_rx, self.on_echo, self.clock = bus, bound_s, on_rx, on_echo, clock
+        self.read_after_send, self.sleep = read_after_send, sleep
         self.pending = collections.deque()
         self.calls = self.echoed = self.stray = 0
         self.echo_times = []
@@ -105,14 +112,16 @@ class EchoWatch:
                         del self.pending[i]
                         break
             t = self.clock()
-            self._read_waiting()
+            if self.read_after_send:
+                self._read_waiting()
             if refused(e):
                 raise SendRefused(t, e) from e
             raise
         entry[0] = self.clock()
         with self._lock:
             self.calls += 1
-        self._read_waiting()
+        if self.read_after_send:
+            self._read_waiting()
 
     def _read_waiting(self) -> None:
         m = self.bus.recv(0.0)
@@ -121,10 +130,15 @@ class EchoWatch:
             m = self.bus.recv(0.0)
 
     def _take(self, m) -> None:
+        if not self.saw(m) and self.on_rx is not None:
+            self.on_rx(m, self.clock())
+
+    def saw(self, m) -> bool:
+        """A frame the caller's own reader read: True for an own echo (``is_rx`` False, not an error frame), matched
+        to the oldest pending send with its key or counted stray, ``on_echo`` called; False for anything else. Calls
+        no ``on_rx`` and checks no bound (the caller calls :meth:`check`)."""
         if getattr(m, "is_rx", True) or m.is_error_frame:
-            if self.on_rx is not None:
-                self.on_rx(m, self.clock())
-            return
+            return False
         k = key_of(m)
         hit = None
         with self._lock:
@@ -139,6 +153,7 @@ class EchoWatch:
                 self.stray += 1
         if hit is not None and self.on_echo is not None:
             self.on_echo(k, hit[0], hit[1])
+        return True
 
     def rebase(self, t: float) -> None:
         """The ACK is back at ``t``: every pending send's age counts from ``t`` at the earliest."""
@@ -170,16 +185,24 @@ class EchoWatch:
             m = self.bus.recv(0.0)
         self.check()
 
-    def finish(self, forgive: int = 0, excuse=None) -> list:
+    def finish(self, forgive: int = 0, excuse=None, read: bool | None = None) -> list:
         """Read until every send is echoed. Once the bound passes, the sends ``excuse(key)`` names, however many,
         and up to ``forgive`` others leave pending and are returned (``[t_sent, key]`` each); more of the others than
         that is :class:`EchoMissing`, its text saying how many were excused and forgiven. An excused send that does
-        echo is counted echoed. Refused while ``suspended`` (the bound is not checked, so it could wait for ever)."""
+        echo is counted echoed. Refused while ``suspended`` (the bound is not checked, so it could wait for ever).
+        ``read`` (default: the constructor's ``read_after_send``): False never reads; it waits for the caller's
+        :meth:`saw` calls, checking the bound every 5 ms."""
         if self.suspended:
             raise EchoWatchError("finish() while suspended: rebase() and clear suspended first", self.clock())
+        if read is None:
+            read = self.read_after_send
         while self.pending:
             try:
-                self.poll(0.005)
+                if read:
+                    self.poll(0.005)
+                else:
+                    self.sleep(0.005)
+                    self.check()
             except EchoMissing as e:
                 with self._lock:
                     n = len(self.pending)
@@ -200,12 +223,14 @@ class EchoWatchedBus:
     """``bus`` (opened with its echoes kept) behind an :class:`EchoWatch`, for a sender that treats it as a plain
     python-can bus: ``send`` goes through the watch, ``recv`` returns only what is not an own echo (it may return
     None before ``timeout`` when only echoes arrived), and either raises :class:`EchoMissing` once the bound passes.
-    ``.inner`` is the python-can bus, ``.watch`` the watch."""
+    ``.inner`` is the python-can bus, ``.watch`` the watch. ``read_after_send=False``: ``send`` does no read, so a
+    reader thread calling ``recv`` does all the reading."""
 
-    def __init__(self, bus, bound_s: float, clock=time.perf_counter):
+    def __init__(self, bus, bound_s: float, clock=time.perf_counter, read_after_send: bool = True):
         self.bus = self.inner = bus
         self._rx = collections.deque()
-        self.watch = EchoWatch(bus, bound_s, on_rx=lambda m, t: self._rx.append(m), clock=clock)
+        self.watch = EchoWatch(bus, bound_s, on_rx=lambda m, t: self._rx.append(m), clock=clock,
+                               read_after_send=read_after_send)
 
     def send(self, msg, timeout: float | None = None) -> None:
         self.watch.send(msg, timeout=0.05 if timeout is None else timeout)

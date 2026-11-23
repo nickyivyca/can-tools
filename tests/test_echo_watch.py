@@ -251,6 +251,85 @@ def test_finish_forgives_and_excuses_up_to_the_count():
     assert not isinstance(e, W.EchoMissing) and "suspended" in str(e)
 
 
+# ------------------------------------------------------------------ read_after_send=False and saw
+
+def test_without_read_after_send_send_never_reads():
+    bus = LoopBus()
+    w = W.EchoWatch(bus, 0.1, clock=Clock(), read_after_send=False)
+    w.send(msg())
+    assert bus.reads == [] and w.calls == 1 and len(w.pending) == 1 and len(bus.rx) == 1, "the echo left queued"
+    bus.refuse = [can.CanOperationError("No buffer space available", error_code=errno.ENOBUFS)]
+    expect(W.SendRefused, lambda: w.send(msg(data=b"\x02")))
+    down = can.CanOperationError("Network is down", error_code=errno.ENETDOWN)
+    bus.refuse = [down]
+    assert expect(can.CanOperationError, lambda: w.send(msg(data=b"\x03"))) is down
+    assert bus.reads == [] and len(w.pending) == 1, "no read after a refused or failed send either"
+
+
+def test_saw_matches_own_echoes_only_and_checks_no_bound():
+    bus, clk, seen, rxd = LoopBus(ack=False), Clock(t=3.0), [], []
+    w = W.EchoWatch(bus, 0.1, on_rx=lambda m, t: rxd.append(m), on_echo=lambda k, ts, te: seen.append(k), clock=clk,
+                    read_after_send=False)
+    w.send(msg())
+    w.send(msg(data=b"\x02"))
+    clk.t = 9.0                                     # long past the bound: saw does not raise
+    err = E.error_frame(E.CAN_ERR_ACK, bytes(8))
+    err.is_rx = False
+    assert w.saw(rx()) is False and w.saw(err) is False and rxd == [], "not an echo: False, no on_rx"
+    assert w.saw(can.Message(arbitration_id=0x123, data=b"\x01", is_extended_id=False, is_rx=False)) is True
+    assert w.saw(can.Message(arbitration_id=0x555, data=b"\x01", is_extended_id=False, is_rx=False)) is True
+    assert w.echoed == 1 and w.stray == 1 and seen == [(0x123, False, b"\x01")] and w.echo_times == [9.0]
+    assert [e[1][2] for e in w.pending] == [b"\x02"]
+    e = expect(W.EchoMissing, w.check)
+    assert e.pending == 1 and e.echoed == 1 and bus.reads == [], "the caller checks; nothing read"
+
+
+def test_finish_without_reading_waits_for_saw_and_keeps_the_bound():
+    bus, clk = LoopBus(), Clock(step=0.001)
+    later = deque()
+
+    naps = [0]
+
+    def sleep(s):                                   # the caller's reader thread, between finish's checks
+        assert s == 0.005
+        naps[0] += 1
+        if naps[0] > 100000:                        # a finish that never checks (a mutant) fails instead of hanging
+            raise RuntimeError("waited for ever")
+        if later:
+            w.saw(later.popleft())
+    w = W.EchoWatch(bus, 0.1, clock=clk, read_after_send=False, sleep=sleep)
+    w.send(msg())
+    later.append(bus.rx.popleft())
+    assert w.finish() == [] and w.echoed == 1 and bus.reads == [], "finish never read"
+    w.send(msg(data=b"\x02"))
+    bus.rx.clear()
+    e = expect(W.EchoMissing, w.finish)
+    assert e.pending == 1 and bus.reads == []
+    w2 = W.EchoWatch(bus, 0.1, clock=Clock(step=0.001), read_after_send=False, sleep=sleep)
+    w2.send(msg(data=b"\x03"))
+    assert len(w2.finish(forgive=1)) == 1 and bus.reads == []
+    w3 = W.EchoWatch(bus, 0.1, clock=Clock(step=0.001), read_after_send=False, sleep=sleep)
+    w3.send(msg(data=b"\x04"))
+    assert w3.finish(read=True) == [] and bus.reads, "read=True overrides: finish reads"
+    bus.reads.clear()
+    w4 = W.EchoWatch(bus, 0.1, clock=Clock(step=0.001), sleep=sleep)
+    w4.send(msg(data=b"\x05"))
+    bus.ack = False
+    w4.send(msg(data=b"\x06"))
+    bus.reads.clear()
+    expect(W.EchoMissing, lambda: w4.finish(read=False))
+    assert bus.reads == [], "read=False overrides the default"
+
+
+def test_echo_watched_bus_without_read_after_send_reads_only_in_recv():
+    bus = LoopBus()
+    b = W.EchoWatchedBus(bus, 0.1, clock=Clock(), read_after_send=False)
+    bus.rx.append(rx(0x7F4))
+    b.send(msg())
+    assert bus.reads == [] and b.watch.read_after_send is False and b.watch.echoed == 0
+    assert b.recv(0.0).arbitration_id == 0x7F4 and b.watch.echoed == 1 and bus.reads
+
+
 # ------------------------------------------------------------------ the watched bus and the open
 
 def test_echo_watched_bus_hands_up_only_what_is_not_an_echo():
@@ -324,9 +403,20 @@ MUTANTS = [
     ("echo_watch", "        entry = [None, key_of(msg)]\n        with self._lock:\n            self.pending.append(entry)",
      "        entry = [None, key_of(msg)]\n        with self._lock:\n            pass"),
     ("echo_watch", "        entry[0] = self.clock()\n", "        entry[0] = 0.0\n"),
-    ("echo_watch", "        with self._lock:\n            self.calls += 1\n        self._read_waiting()",
+    ("echo_watch", "        with self._lock:\n            self.calls += 1\n        if self.read_after_send:\n            self._read_waiting()",
      "        with self._lock:\n            self.calls += 1"),
-    ("echo_watch", "            t = self.clock()\n            self._read_waiting()\n",
+    ("echo_watch", "        with self._lock:\n            self.calls += 1\n        if self.read_after_send:",
+     "        with self._lock:\n            self.calls += 1\n        if True:"),
+    ("echo_watch", "            t = self.clock()\n            if self.read_after_send:", "            t = self.clock()\n            if True:"),
+    ("echo_watch", "        if not self.saw(m) and self.on_rx is not None:", "        if self.on_rx is not None:"),
+    ("echo_watch", "        if hit is not None and self.on_echo is not None:\n            self.on_echo(k, hit[0], hit[1])\n        return True",
+     "        if hit is not None and self.on_echo is not None:\n            self.on_echo(k, hit[0], hit[1])\n        return hit is not None"),
+    ("echo_watch", "        if read is None:\n            read = self.read_after_send", "        if read is None:\n            read = True"),
+    ("echo_watch", "                if read:\n", "                if True:\n"),
+    ("echo_watch", "                    self.sleep(0.005)\n                    self.check()", "                    self.sleep(0.005)"),
+    ("echo_watch", "                    self.sleep(0.005)\n", "                    self.sleep(0.0)\n"),
+    ("echo_watch", "                               read_after_send=read_after_send)", "                               read_after_send=True)"),
+    ("echo_watch", "            t = self.clock()\n            if self.read_after_send:\n                self._read_waiting()\n",
      "            t = self.clock()\n"),
     ("echo_watch", "                    if x is entry:\n                        del self.pending[i]",
      "                    if False:\n                        del self.pending[i]"),
