@@ -165,7 +165,13 @@ at `t0 + offset_s` on an absolute schedule that is never reset (a late frame goe
 spin, releasing the GIL to a reader thread in the same process). `PaceResult`: `sent`, `failed`, `start_lag_s`,
 `max_lag_s` (due time to the call of `send`), `max_send_s`, `catchup` (frames already due when the previous send
 returned), `elapsed_s`, `first_error` / `errors`, `ended`. `looped(frames, span_s)` repeats a slice with the offset
-growing. No CAN is touched and no verdict made.
+growing. No CAN is touched and no verdict made. Two hooks (gen-inhibit reviewer, 2026-12-02, for its flood loops;
+approved by both ESP reviewers): `before(i, due)`, called once before each frame's wait, also for a frame already
+due; and `fill(i, due)`, called inside the wait only while `clock() < due - fill_guard_s` (so never for a frame
+already due), returning the clock time of its next call or None, with `pace` waiting between calls in its own
+`wait`. `PaceResult` counts them: `before_calls`, `max_before_s`, `fill_calls`, `max_fill_s`, `fill_overrun` (the
+last fill call returned after the frame's due time). A hook's exception propagates, not counted in `failed`; any
+exception that ends the run carries the result so far as `exc.pace_result` (charge-interposer reviewer).
 
 `<interface>:serial:<s>` also names the backend. On Linux an Innomaker is either on
 the kernel's gs_usb driver (SocketCAN) or on libusb (python-can `gs_usb`), with the

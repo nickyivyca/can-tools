@@ -499,7 +499,10 @@ class PaceResult:
     already due when the previous send returned, so sent with no wait. ``elapsed_s``: from ``t0`` to the end.
     ``first_error`` and ``errors`` (the first ``errors_kept``): ``{"index", "offset_s", "t" (host time.time()),
     "error" ("Type: text")}``. ``ended``: ``"end"`` (the schedule ran out), ``"stop"`` (the stop event), ``"until"``
-    (the next offset was past ``until_s``) or ``"error"`` (``stop_on_error``)."""
+    (the next offset was past ``until_s``) or ``"error"`` (``stop_on_error``).
+    ``before_calls`` / ``max_before_s`` and ``fill_calls`` / ``max_fill_s``: how often :func:`pace` called its
+    ``before`` and ``fill`` hooks and the longest single call. ``fill_overrun``: frames whose last ``fill`` call
+    returned after the frame's due time (the fill made the frame late; its lag is in ``max_lag_s``)."""
     sent: int = 0
     failed: int = 0
     start_lag_s: Optional[float] = None
@@ -510,6 +513,11 @@ class PaceResult:
     first_error: Optional[dict] = None
     errors: list = field(default_factory=list)
     ended: str = "end"
+    before_calls: int = 0
+    max_before_s: float = 0.0
+    fill_calls: int = 0
+    max_fill_s: float = 0.0
+    fill_overrun: int = 0
 
 
 def _wait_until(due: float, wait: str, spin_s: float, clock, sleep) -> None:
@@ -525,8 +533,28 @@ def _wait_until(due: float, wait: str, spin_s: float, clock, sleep) -> None:
             pass
 
 
+def _fill(i, due, fill, guard_s, wait, spin_s, clock, sleep, res) -> None:
+    edge = due - guard_s
+    last_ret = None
+    while clock() < edge:
+        t_in = clock()
+        res.fill_calls += 1
+        try:
+            nxt = fill(i, due)
+        finally:
+            last_ret = clock()
+            res.max_fill_s = max(res.max_fill_s, last_ret - t_in)
+        if nxt is None:
+            break
+        if nxt > last_ret:
+            _wait_until(min(nxt, edge), wait, spin_s, clock, sleep)
+    if last_ret is not None and last_ret > due:
+        res.fill_overrun += 1
+
+
 def pace(schedule, send, *, t0: Optional[float] = None, wait: str = "hybrid", spin_s: float = 0.002, stop=None,
          until_s: Optional[float] = None, catch=(Exception,), stop_on_error: bool = False, errors_kept: int = 50,
+         before=None, fill=None, fill_guard_s: float = 0.0,
          clock=time.perf_counter, sleep=time.sleep) -> PaceResult:
     """Call ``send(item)`` for each ``(offset_s, item)`` of ``schedule`` at ``t0 + offset_s`` (``t0``: the clock when
     called, by default). The schedule is absolute and never reset: a late frame is sent at once and the time lost is
@@ -539,11 +567,39 @@ def pace(schedule, send, *, t0: Optional[float] = None, wait: str = "hybrid", sp
     each frame) or before the first frame whose offset is past ``until_s``. Exceptions in ``catch`` are counted and
     kept (:class:`PaceResult`); with ``stop_on_error`` the first ends the run; any other propagates. ``send`` is the
     caller's own (``bus.send``, :func:`send_waiting`, ``EchoWatch.send``): nothing here touches CAN, and no verdict
-    is made here."""
+    is made here.
+
+    Two hooks, both the caller's own and both off by default (gen-inhibit reviewer, 2026-12-02, for its flood loops;
+    plan reverse-it ``tools/plans/pace-fill-hook.md``): ``before(i, due)`` is called once before frame ``i``'s wait,
+    also for a frame already due (after the ``stop`` / ``until_s`` checks; e4's per-frame poster start).
+    ``fill(i, due)`` is called inside the wait, only while ``clock() < due - fill_guard_s``, so never for a frame
+    already due; it returns the clock time it next wants to be called, or None for no more calls before this frame,
+    and :func:`pace` waits to the earlier of that and ``due - fill_guard_s`` with its own ``wait``. The hooks' time
+    counts against the frame (it shows in its lag). ``due`` is on ``clock``. An exception from either hook
+    propagates, not counted in ``failed`` or ``errors``.
+
+    Any exception that ends the run (from a hook, or from ``send`` outside ``catch``) carries the result so far as
+    ``exc.pace_result``, with ``elapsed_s`` set (charge-interposer reviewer, 2026-12-02)."""
     if wait not in PACE_WAITS:
         raise ValueError(f"pace: wait={wait!r}; one of {', '.join(PACE_WAITS)}")
     start = clock() if t0 is None else t0
     res = PaceResult()
+    try:
+        _pace(schedule, send, start, wait, spin_s, stop, until_s, catch, stop_on_error, errors_kept, before, fill,
+              fill_guard_s, clock, sleep, res)
+    except BaseException as e:
+        res.elapsed_s = clock() - start
+        try:
+            e.pace_result = res
+        except Exception:                           # noqa: BLE001 -- an exception object that takes no attribute
+            pass
+        raise
+    res.elapsed_s = clock() - start
+    return res
+
+
+def _pace(schedule, send, start, wait, spin_s, stop, until_s, catch, stop_on_error, errors_kept, before, fill,
+          fill_guard_s, clock, sleep, res) -> None:
     prev_return = None
     for i, (off, item) in enumerate(schedule):
         if stop is not None and stop.is_set():
@@ -555,6 +611,15 @@ def pace(schedule, send, *, t0: Optional[float] = None, wait: str = "hybrid", sp
         due = start + off
         if prev_return is not None and prev_return >= due:
             res.catchup += 1
+        if before is not None:
+            t_in = clock()
+            res.before_calls += 1
+            try:
+                before(i, due)
+            finally:
+                res.max_before_s = max(res.max_before_s, clock() - t_in)
+        if fill is not None:
+            _fill(i, due, fill, fill_guard_s, wait, spin_s, clock, sleep, res)
         _wait_until(due, wait, spin_s, clock, sleep)
         t_call = clock()
         lag = t_call - due
@@ -581,8 +646,6 @@ def pace(schedule, send, *, t0: Optional[float] = None, wait: str = "hybrid", sp
             res.sent += 1
         res.max_send_s = max(res.max_send_s, t_ret - t_call)
         prev_return = t_ret
-    res.elapsed_s = clock() - start
-    return res
 
 
 def looped(frames, span_s: float):

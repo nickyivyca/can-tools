@@ -1,4 +1,5 @@
-"""canbench.replay.pace and looped: the absolute schedule, lag, catch-up, the three waits, stops and errors.
+"""canbench.replay.pace and looped: the absolute schedule, lag, catch-up, the three waits, stops and errors, the
+before and fill hooks, and the partial result on an exception.
 
 Synthetic: a fake clock that moves by a small tick on each read, by what sleep is asked for, and by what a send takes;
 sends are no-ops that record when they were called. One check runs on the real clock with a no-op send. Nothing
@@ -32,6 +33,8 @@ class Fake:
 
     def clock(self):
         self.reads += 1
+        if self.reads > 5_000_000:                  # a mutant's endless loop ends as a failure, not a hang
+            raise RuntimeError("fake clock read 5,000,000 times")
         self.t += TICK
         return self.t
 
@@ -195,6 +198,151 @@ def test_real_clock_noop_send_at_4000_fps():
         assert r.sent == 200 and got == list(range(200)) and r.elapsed_s >= 199 / 4000.0, (wait, r)
 
 
+# ------------------------------------------------------------------ the before and fill hooks
+
+class HookErr(Exception):
+    pass
+
+
+def test_fill_is_called_only_while_time_is_left_before_the_guard():
+    f = Fake()
+    calls = []
+
+    def fill(i, due):
+        calls.append((i, due, f.t))
+        return f.t + 0.001
+    r = f.run([(0.0, "a"), (0.01, "b")], fill=fill, fill_guard_s=0.0035)
+    assert {c[0] for c in calls} == {1}, "not for frame 0, already due at t0: %r" % calls
+    assert all(c[1] == 1000.01 for c in calls), calls
+    edge = 1000.01 - 0.0035
+    assert all(c[2] < edge for c in calls) and calls[-1][2] > edge - 0.0011, (edge, calls[-3:])
+    assert len(calls) == 7 and r.fill_calls == 7, (len(calls), r.fill_calls)
+    assert close(dict(f.calls)["b"], 1000.01) and r.sent == 2, f.calls
+    f2 = Fake(takes={"b": 0.015})
+    calls2 = []
+    f2.run([(0.0, "a"), (0.01, "b"), (0.02, "c")], fill=lambda i, due: calls2.append(i))
+    assert calls2 == [1], "frame 2 was due when b's send returned: no fill for it; %r" % calls2
+
+
+def test_the_fill_return_value_sets_the_next_call():
+    f = Fake()
+    calls = []
+    plan = {0: 0.004, 1: None}
+
+    def fill(i, due):
+        calls.append(f.t)
+        d = plan[len(calls) - 1]
+        return None if d is None else f.t + d
+    f.run([(0.0, "a"), (0.01, "b")], fill=fill)
+    assert len(calls) == 2 and close(calls[1] - calls[0], 0.004), calls
+    f2 = Fake()
+    n = []
+    f2.run([(0.0, "a"), (0.01, "b")], fill=lambda i, due: n.append(f2.t))
+    assert len(n) == 1, "None: no more calls before that frame"
+    f3 = Fake()
+    t3 = []
+    f3.run([(0.0, "a"), (0.01, "b")], fill=lambda i, due: (t3.append(f3.t), f3.t - 1.0 if len(t3) == 1 else None)[1])
+    assert len(t3) == 2 and t3[1] - t3[0] < 1e-4, "a time in the past: called again at once; %r" % t3
+    f4 = Fake()
+    r4 = f4.run([(0.0, "a"), (0.01, "b")], fill=lambda i, due: f4.t + 1.0)
+    assert close(dict(f4.calls)["b"], 1000.01) and close(r4.max_lag_s, 0.0), "a time past due: the frame keeps it"
+
+
+def test_the_fill_waits_use_the_wait_mode():
+    def once(f):
+        state = []
+
+        def fill(i, due):
+            state.append(f.t)
+            return f.t + 0.005 if len(state) == 1 else None
+        return fill
+    f = Fake()
+    f.run([(0.0, "a"), (0.02, "b")], fill=once(f), spin_s=0.002)
+    assert close(f.sleeps[0], 0.003), f.sleeps
+    f2 = Fake()
+    f2.run([(0.0, "a"), (0.02, "b")], fill=once(f2), wait="spin")
+    assert f2.sleeps == [], f2.sleeps[:3]
+    f3 = Fake()
+    f3.run([(0.0, "a"), (0.02, "b")], fill=once(f3), wait="yield", spin_s=0.002)
+    assert close(f3.sleeps[0], 0.003) and f3.sleeps[1] == 0, f3.sleeps[:3]
+
+
+def test_an_exception_ends_the_run_with_the_partial_result():
+    f = Fake()
+
+    def fill(i, due):
+        if i == 2:
+            raise HookErr("flood adapter gone")
+        return None
+    try:
+        f.run([(0.0, "a"), (0.01, "b"), (0.02, "c")], fill=fill)
+    except HookErr as e:
+        r = e.pace_result
+        assert r.sent == 2 and r.failed == 0 and r.errors == [] and r.fill_calls == 2, r
+        assert close(r.elapsed_s, 0.01, 1e-3) and [c[0] for c in f.calls] == ["a", "b"], (r, f.calls)
+    else:
+        raise AssertionError("fill's exception was swallowed")
+    f2 = Fake()
+
+    def before(i, due):
+        if i == 1:
+            raise HookErr("poster")
+    try:
+        f2.run([(0.0, "a"), (0.01, "b")], before=before)
+    except HookErr as e:
+        assert e.pace_result.sent == 1 and e.pace_result.before_calls == 2 and [c[0] for c in f2.calls] == ["a"]
+    else:
+        raise AssertionError("before's exception was swallowed")
+    f3 = Fake(fail={"b": HookErr("not in catch")})
+    try:
+        f3.run([(0.0, "a"), (0.01, "b")], catch=(OSError,))
+    except HookErr as e:
+        assert e.pace_result.sent == 1 and close(e.pace_result.elapsed_s, 0.01, 1e-3), e.pace_result
+    else:
+        raise AssertionError("send's exception was swallowed")
+
+
+def test_fill_counts_and_overrun():
+    f = Fake()
+    takes = iter([0.0005, 0.0001])
+
+    def fill(i, due):
+        f.t += next(takes, 0.0)
+        return f.t + 0.001 if i == 1 else None
+    r = f.run([(0.0, "a"), (0.01, "b")], fill=fill)
+    assert close(r.max_fill_s, 0.0005, 2e-5) and r.fill_overrun == 0, r
+    f2 = Fake()
+
+    def slow(i, due):
+        if i == 1:
+            f2.t += 0.015
+        return None
+    r2 = f2.run([(0.0, "a"), (0.01, "b"), (0.03, "c")], fill=slow)
+    assert r2.fill_overrun == 1 and close(r2.max_lag_s, 0.005, 1e-3), r2
+    ts = dict(f2.calls)
+    assert close(ts["b"], 1000.015, 1e-3) and close(ts["c"], 1000.03), "absolute: c keeps its due time; %r" % ts
+
+
+def test_before_once_per_frame_also_when_due_and_before_fill():
+    f = Fake(takes={"b": 0.015})
+    ev = []
+    f.run([(0.0, "a"), (0.01, "b"), (0.02, "c")],
+          before=lambda i, due: ev.append(("before", i, due)), fill=lambda i, due: ev.append(("fill", i, due)))
+    assert [e for e in ev if e[0] == "before"] == [("before", 0, 1000.0), ("before", 1, 1000.01),
+                                                   ("before", 2, 1000.02)], ev
+    assert ev.index(("before", 1, 1000.01)) < ev.index(("fill", 1, 1000.01)), ev
+    f2 = Fake()
+    takes = iter([0.0004, 0.0001])
+    seen = []
+
+    def before(i, due):
+        seen.append(i)
+        f2.t += next(takes, 0.0)
+    r2 = f2.run([(0.0, "a"), (0.01, "b"), (0.02, "c")], before=before, until_s=0.015)
+    assert seen == [0, 1] and r2.before_calls == 2 and r2.ended == "until", (seen, r2)
+    assert close(r2.max_before_s, 0.0004, 2e-5), r2
+
+
 # ------------------------------------------------------------------ runner and can-fail
 
 MUTANTS = [
@@ -228,7 +376,30 @@ MUTANTS = [
     ("replay", "    if not frames:\n        raise ValueError", "    if False:\n        raise ValueError"),
     ("replay", "    if not span_s > 0:", "    if False:"),
     ("replay", "            res.sent += 1", "            pass"),
-    ("replay", "    res.elapsed_s = clock() - start", "    res.elapsed_s = 0.0"),
+    ("replay", "        raise\n    res.elapsed_s = clock() - start", "        raise\n    res.elapsed_s = 0.0"),
+    ("replay", "    edge = due - guard_s\n", "    edge = due\n"),
+    ("replay", "        if nxt is None:\n            break", "        if nxt is None:\n            nxt = last_ret"),
+    ("replay", "        if nxt > last_ret:\n", "        if False:\n"),
+    ("replay", "            _wait_until(min(nxt, edge), wait, spin_s, clock, sleep)",
+     "            _wait_until(nxt, wait, spin_s, clock, sleep)"),
+    ("replay", "            _wait_until(min(nxt, edge), wait, spin_s, clock, sleep)",
+     "            _wait_until(min(nxt, edge), \"spin\", spin_s, clock, sleep)"),
+    ("replay", "    if last_ret is not None and last_ret > due:", "    if last_ret is not None:"),
+    ("replay", "        res.fill_overrun += 1", "        pass"),
+    ("replay", "        res.fill_calls += 1", "        pass"),
+    ("replay", "            res.max_fill_s = max(res.max_fill_s, last_ret - t_in)",
+     "            res.max_fill_s = last_ret - t_in"),
+    ("replay", "            nxt = fill(i, due)", "            nxt = fill(i, edge)"),
+    ("replay", "                before(i, due)", "                before(i, off)"),
+    ("replay", "        if before is not None:\n            t_in", "        if before is not None and clock() < due:\n            t_in"),
+    ("replay", "            res.before_calls += 1", "            pass"),
+    ("replay", "                res.max_before_s = max(res.max_before_s, clock() - t_in)",
+     "                res.max_before_s = clock() - t_in"),
+    ("replay", "        if fill is not None:\n            _fill(i, due, fill, fill_guard_s, wait, spin_s, clock, sleep, res)\n",
+     ""),
+    ("replay", "            e.pace_result = res", "            pass"),
+    ("replay", "        res.elapsed_s = clock() - start\n        try:", "        try:"),
+    ("replay", "    except BaseException as e:", "    except OSError as e:"),
 ]
 
 
