@@ -283,6 +283,7 @@ def open_role(role: str, *, bitrate: int | None = None, modes=None, hw_timestamp
     if res.interface == "gs_usb":
         _release_on_shutdown(bus)
         _send_timeout(bus)
+        bus.bench_gs_mode = "start"             # bench_layer.gs_mode: what was last sent, not read back
     try:
         bus.bench_role = res
     except AttributeError:

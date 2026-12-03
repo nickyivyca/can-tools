@@ -119,7 +119,7 @@ roles`; `open_bench(role, bitrate, mode=, hw_timestamps=, restore=True, if_up="t
 caller's mode (defaults `DEFAULT_MODES`: pcanfd pcan, canchg and canmain libusb, kvaser socketcan), brings a
 SocketCAN link up, opens it by role, and on `shutdown()` puts it back as found; a failed open, at any step (a mode
 that did not settle, a link that read back wrong, the open itself), puts it back too. `restore=False` keeps it for
-a whole run; `if_up="refuse"` refuses a role whose link is found up, touching nothing (`LinkFoundUp`, a `BenchLayerError` carrying `role`, `netdev` and the `link` read). A libusb gs_usb role must
+a whole run; `gs_mode(bus, start)` (gen-inhibit reviewer, 2026-12-02) puts an open libusb gs_usb role in START (the open's flags: it acknowledges) or RESET (silent) by one MODE control transfer, never `GsUsb.start()`, behind the guard, and returns the perf times just before and after it (no read-back; `bus.bench_gs_mode` is what was last sent); it refuses any other bus, a non-bool `start`, a shut-down bus and a device with more than one channel, so a probe opens its acknowledging node once per arm; `if_up="refuse"` refuses a role whose link is found up, touching nothing (`LinkFoundUp`, a `BenchLayerError` carrying `role`, `netdev` and the `link` read). A libusb gs_usb role must
 be read: the device stops taking sends after 257 unread TX echoes; `drain=True` (libusb gs_usb only) runs a reader
 thread that reads and counts everything (`bus.bench_drain`) for a caller that only sends, refuses `recv` while it
 runs, and stops on `bus.stop_drain()` or `shutdown()`; its counts are split at the bus's first `send()` (`before_send`, with the first 32 frames' kind, id and data, and `after_send`), and `open_bench` returns once a drain read has come back empty (`primed`, at most 50 ms), so a frame the device hands over at open (one left from an earlier session) is counted before the first send; it reads 1 ms at a time, so a stop waits out at most one read (`stop_ms` in the counts; on the bench 1.1-2.5 ms, the whole `shutdown()` 1.5-3.0 ms). A libusb gs_usb role from `open_role` honours
@@ -209,7 +209,8 @@ canbench/
   bench_roles.py open a bench adapter by its canctl role (canctl roles -> resolve / open_role, refusals),
                  role:<role> ids on detected adapters; shared/bench SPEC section 8 (2026-11-18)
   bench_layer.py the bench-role layer: guard, canctl link/mode with read-back, open_bench (restore as found),
-                 pick refusals, bus-error classifier (2026-11-19)
+                 pick refusals, bus-error classifier (2026-11-19); gs_mode, START/RESET on an open
+                 libusb gs_usb bus (2026-12-02)
   bench_scan.py  the adapter-open scan a project runs on its own tree (2026-11-19)
   reader_guard.py  the screen (missed frames, state rows), the reader record, guard, GuardedReader and
                  ForkedReader (a reader in a fork child) (2026-11-21)

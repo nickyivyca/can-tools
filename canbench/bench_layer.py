@@ -33,6 +33,11 @@ bring a link up or down, on an explicit call, behind a plugged-in bench guard):
   (``before_send``, with the frames' ids, and ``after_send``: the device can hand a frame left from an earlier
   session to the next open); ``recv`` is refused while it runs, and ``bus.stop_drain()`` or ``shutdown()`` stops
   it.
+* :func:`gs_mode` -- an open libusb gs_usb bus to START (the flags its open started it with: it acknowledges) or
+  RESET (the controller off: silent) by one MODE control transfer, never ``GsUsb.start()``; returns the perf
+  times just before and after it, since gs_usb has no mode read-back (gen-inhibit reviewer, 2026-12-02, after the
+  charge-interposer's ``gs_mode()`` in ``bench_t19_probe.py``; plan reverse-it ``tools/plans/bench-gs-mode.md``).
+  A probe opens the acknowledging node once for a whole arm and switches it per hold.
 * :func:`refuse_picks` -- index, channel, USB bus / address, device id, serial and interface keywords are refused
   everywhere here: an adapter is asked for by its role (shared/bench SPEC section 8).
 * :func:`bus_error` / :func:`bus_error_class` -- the error-frame classifier (gen-inhibit reviewer, 2026-11-18): on
@@ -67,6 +72,7 @@ POLL_S = 0.25
 RC_MEANING = {2: "refused", 3: "did not take"}         # canctl's header
 sleep = time.sleep
 monotonic = time.monotonic
+perf = time.perf_counter                # gs_mode's window bounds
 
 PICK_KW = ("channel", "index", "bus", "address", "device_id", "serial", "interface")
 MODES_BY_KIND = {"gs_usb": ("socketcan", "libusb"), "kvaser": ("socketcan", "linuxcan"), "pcan": ("pcan",),
@@ -531,6 +537,65 @@ def _restore_on_shutdown(bus, role, found, now_mode):
             _put_back(role, found, now_mode)
 
     bus.shutdown = shutdown
+
+
+def gs_mode(bus, start: bool) -> tuple[float, float]:
+    """Put an open libusb gs_usb ``bus`` (from :func:`open_bench` or ``bench_roles.open_role``) in START
+    (``start=True``: the flags its open started it with, so it acknowledges) or RESET (``start=False``: the
+    controller off, silent), by one MODE control transfer. Never ``GsUsb.start()`` or ``reset()``, and no
+    BITTIMING: the timing the open set stays.
+
+    Returns ``(t_before, t_after)``: ``perf`` just before and just after the transfer. gs_usb has no mode
+    read-back, so these bound when the mode changed. ``bus.bench_gs_mode`` is "start" or "reset": what the last
+    transfer that returned sent (the open sets "start"), not a read-back. Nothing here stops a send while the bus
+    is in RESET; the caller must not send then.
+
+    Refused with nothing sent (:class:`BenchLayerError`): any bus other than a libusb gs_usb role, a ``start``
+    that is not a bool, a bus already shut down, one its open never started, and a device with more than one
+    channel. gs_usb 0.3.1 drives channel 0 only (its MODE and BITTIMING transfers send wValue 0, its frames carry
+    channel 0), so the transfer sends wValue 0 and a device whose config reports more channels is refused
+    (charge-interposer reviewer, 2026-12-02); the config is read once per bus, after the guard. The bench guard
+    runs before anything is read from or sent to the device. A ``usb.core.USBError`` raises
+    :class:`BenchLayerError`, chained, and ``bench_gs_mode`` keeps its old value."""
+    res = getattr(bus, "bench_role", None)
+    if res is None or getattr(res, "interface", None) != "gs_usb":
+        raise BenchLayerError(f"gs_mode: not a libusb gs_usb bus opened by role "
+                              f"({type(bus).__name__}, interface {getattr(res, 'interface', None)}); nothing sent")
+    role = res.role.role
+    if not isinstance(start, bool):
+        raise BenchLayerError(f"gs_mode {role}: start={start!r}; True (START) or False (RESET); nothing sent")
+    want = "start" if start else "reset"
+    if getattr(bus, "_is_shutdown", False):
+        raise BenchLayerError(f"gs_mode {role} {want}: the bus is shut down; nothing sent")
+    dev = getattr(bus, "gs_usb", None)
+    flags = getattr(dev, "device_flags", None)
+    if flags is None:
+        raise BenchLayerError(f"gs_mode {role} {want}: the bus has no device_flags (its open never started it); "
+                              f"nothing sent")
+    guard(f"gs_mode {role} {want}")
+    import usb.core
+    from gs_usb import gs_usb as G
+    icount = getattr(bus, "_bench_gs_icount", None)
+    if icount is None:
+        try:
+            icount = dev.device_info.icount
+        except usb.core.USBError as e:
+            raise BenchLayerError(f"gs_mode {role} {want}: reading the device config failed: {e}; nothing sent") \
+                from e
+        bus._bench_gs_icount = icount
+    if icount != 0:
+        raise BenchLayerError(f"gs_mode {role} {want}: the device has {icount + 1} channels; gs_usb drives channel 0 "
+                              f"only, so gs_mode refuses a device with more than one; nothing sent")
+    mode = G.DeviceMode(G.GS_CAN_MODE_START, flags) if start else G.DeviceMode(G.GS_CAN_MODE_RESET, 0)
+    payload = mode.pack()
+    t_before = perf()
+    try:
+        dev.gs_usb.ctrl_transfer(0x41, G._GS_USB_BREQ_MODE, 0, 0, payload)
+    except usb.core.USBError as e:
+        raise BenchLayerError(f"gs_mode {role} {want}: the MODE transfer failed: {e}") from e
+    t_after = perf()
+    bus.bench_gs_mode = want
+    return t_before, t_after
 
 
 def _is_socketcan(bus) -> bool:
