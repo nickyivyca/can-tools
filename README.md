@@ -147,6 +147,11 @@ that outlives `join(timeout)` is recorded as `ReaderHung`, not killed); `ForkedR
 child (POSIX), rows batched over a one-way pipe and rebuilt as `can.Message` (`RowMessage`) in the parent, an
 `extract(msg)` hook's dict set as attributes on each (a project's per-frame stamps), the record shipped at the end,
 a child that outlives `join(timeout)` killed (`ReaderHung`), a pipe closed before the end recorded (`ReaderLost`).
+Two options (gen-inhibit reviewer, 2026-12-02, approved by both ESP reviewers): `on_state="row"` (on `screen`,
+`read_loop` and both readers) also returns a state row as a row, still counted in `states` and `state_log`, and the
+record names the mode (`record.on_state`, also across the pipe); `GuardedReader(catch=BaseException)` records a
+`SystemExit` or `KeyboardInterrupt` that ends the thread (a caught exception always ends the reader). The defaults,
+`"count"` and `Exception`, are as before.
 No VOID lines or verdicts: those stay in each project.
 
 **`canbench.echo_watch`, own-echo accounting on a SocketCAN bus** (same request and approval): `EchoWatch(bus,

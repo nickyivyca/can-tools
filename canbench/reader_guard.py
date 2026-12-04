@@ -12,15 +12,18 @@ in each project.
 * :func:`screen` -- one read through the classifier: a data frame, and an error frame that
   :func:`bench_layer.bus_error` counts, are kept (returned); an error frame :func:`missed` names raises
   :class:`MissedFrames` (``on_missed="stop"``, the default) or is kept and noted in the record (``"mark"``); any
-  other error frame is a state row (error warning, passive, back to active): counted and logged in the record, not
-  returned. Off SocketCAN and ``CanbenchPcanBus`` every error frame counts as a bus error (can-tools' classifier), so
+  other error frame is a state row (error warning, passive, back to active): counted and logged in the record, and
+  not returned (``on_state="count"``, the default) or also returned as a row (``"row"``; gen-inhibit reviewer,
+  2026-12-02: its witnesses keep these frames as rows, with their stamps; plan reverse-it
+  ``tools/plans/reader-guard-state-rows.md``). The record names the mode (``on_state``). Off SocketCAN and ``CanbenchPcanBus`` every error frame counts as a bus error (can-tools' classifier), so
   it is kept.
 * :class:`ReaderRecord` -- what a reader recorded: the first exception only (``"Type: text"``, its type's name, host
   and perf time), the first missed-frames reason, the state-row count and the first 256 state rows with their perf
   time, the rows kept. ``as_dict()`` / ``from_dict()`` carry it across a process boundary.
 * :func:`guard` -- runs a step until a stop event is set; the first exception is recorded and ends the loop.
-  It catches ``Exception`` in a thread; :class:`ForkedReader`'s child catches ``BaseException`` so its end message is
-  always sent (both reviewers, 2026-11-21).
+  It catches ``Exception`` in a thread (``GuardedReader(catch=BaseException)`` widens it, gen-inhibit reviewer,
+  2026-12-02); :class:`ForkedReader`'s child catches ``BaseException`` so its end message is always sent (both
+  reviewers, 2026-11-21). A caught exception always ends the loop.
 * :func:`read_loop` -- both readers' loop: :func:`screen` over ``bus.recv(read_s)`` until stop, rows to
   ``on_row``; with ``drain`` (the default) it reads on after stop until a read comes back empty, so frames queued at
   stop are read (gen-inhibit reviewer, 2026-11-21: a witness window must reach its end); then ``end_extra(bus)``,
@@ -54,6 +57,7 @@ from . import errors as _errors
 
 STATE_LOG_MAX = 256                 # state rows kept with their time (both reviewers, 2026-11-21); all are counted
 ON_MISSED = ("stop", "mark")
+ON_STATE = ("count", "row")
 BATCH_S = 0.05                      # a fork child sends its rows this often (gen-inhibit's ProcWitness)
 
 
@@ -87,14 +91,16 @@ class ReaderRecord:
     its type's name; ``t`` the host time (``time.time()``, for kernel-log windows) and ``t_perf``
     (``time.perf_counter()``) when it was recorded. Only the first exception is kept. ``missed`` is the first
     missed-frames reason (:func:`missed`), whether the reader stopped on it or marked it. ``states`` counts the state
-    rows :func:`screen` kept out of the rows; ``state_log`` holds the first :data:`STATE_LOG_MAX` as
+    rows :func:`screen` saw (in ``on_state="row"`` mode they are in ``rows`` too; ``on_state`` names the mode the
+    reader ran in, so a reader of the record knows); ``state_log`` holds the first :data:`STATE_LOG_MAX` as
     ``(t_perf, state)``, ``state`` being :func:`errors.decode`'s (``None`` for a frame that names no state).
     ``rows`` counts the rows :func:`screen` returned; ``extra`` is the value of a reader's ``end_extra(bus)``."""
 
-    FIELDS = ("name", "error", "exc_type", "t", "t_perf", "missed", "states", "state_log", "rows", "extra")
+    FIELDS = ("name", "error", "exc_type", "t", "t_perf", "missed", "states", "state_log", "rows", "extra", "on_state")
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, on_state: str = "count"):
         self.name = name
+        self.on_state = on_state
         self.error = None
         self.exc_type = None
         self.t = None
@@ -158,12 +164,19 @@ def missed(msg) -> str | None:
     return None
 
 
-def screen(bus, msg, rec: ReaderRecord | None = None, on_missed: str = "stop"):
-    """One message read from ``bus`` -> the message to keep as a row, or None (nothing read, or a state row). See the
-    module doc. With ``on_missed="stop"`` a missed-frames row raises :class:`MissedFrames`; with ``"mark"`` it is
-    kept and its reason noted in ``rec.missed`` (the first only)."""
+def _check(on_missed, on_state):
     if on_missed not in ON_MISSED:
         raise ReaderGuardError(f"on_missed {on_missed!r}: one of {', '.join(ON_MISSED)}")
+    if on_state not in ON_STATE:
+        raise ReaderGuardError(f"on_state {on_state!r}: one of {', '.join(ON_STATE)}")
+
+
+def screen(bus, msg, rec: ReaderRecord | None = None, on_missed: str = "stop", on_state: str = "count"):
+    """One message read from ``bus`` -> the message to keep as a row, or None (nothing read, or a state row in
+    ``on_state="count"`` mode). See the module doc. With ``on_missed="stop"`` a missed-frames row raises
+    :class:`MissedFrames`; with ``"mark"`` it is kept and its reason noted in ``rec.missed`` (the first only). A state
+    row is counted and logged in ``rec`` in both ``on_state`` modes; ``"row"`` also returns it."""
+    _check(on_missed, on_state)
     if msg is None:
         return None
     if msg.is_error_frame:
@@ -178,7 +191,8 @@ def screen(bus, msg, rec: ReaderRecord | None = None, on_missed: str = "stop"):
         elif not _layer.bus_error(bus, msg):
             if rec is not None:
                 rec.note_state(_errors.decode(msg).state)
-            return None
+            if on_state == "count":
+                return None
     if rec is not None:
         rec.rows += 1
     return msg
@@ -196,12 +210,15 @@ def guard(rec: ReaderRecord, stop, step, catch=Exception) -> None:
 
 
 def read_loop(bus, rec: ReaderRecord, stop, on_row, *, read_s: float = 0.05, on_missed: str = "stop",
-              drain: bool = True, end_extra=None, tick=None, catch=Exception) -> None:
+              drain: bool = True, end_extra=None, tick=None, catch=Exception, on_state: str = "count") -> None:
     """The readers' loop: ``screen(bus, bus.recv(read_s), rec, on_missed)`` until ``stop`` is set, each row to
     ``on_row(msg)``; with ``drain``, after stop it reads on with ``recv(0.0)`` until a read comes back empty (frames
     already queued at stop are read, not dropped). The first exception of ``catch`` is recorded and ends the loop.
     Then ``end_extra(bus)``, if given, is run and its value kept in ``rec.extra`` (an exception there is recorded
-    too). ``tick()``, if given, runs after every read (the fork child's batching)."""
+    too). ``tick()``, if given, runs after every read (the fork child's batching). ``on_state`` goes to
+    :func:`screen` and into ``rec.on_state``."""
+    _check(on_missed, on_state)
+    rec.on_state = on_state
     try:
         while True:
             stopping = stop.is_set()
@@ -210,7 +227,7 @@ def read_loop(bus, rec: ReaderRecord, stop, on_row, *, read_s: float = 0.05, on_
             m = bus.recv(0.0 if stopping else read_s)
             if m is None and stopping:
                 break
-            m = screen(bus, m, rec, on_missed)
+            m = screen(bus, m, rec, on_missed, on_state)
             if m is not None:
                 on_row(m)
             if tick is not None:
@@ -228,14 +245,16 @@ class GuardedReader:
     """A reader thread over ``bus`` running :func:`read_loop` until :meth:`stop` (and, with ``drain``, the default,
     on to an empty read); each row goes to ``on_row(msg)`` (on the reader thread) or, with none, to ``.rows_kept``.
     ``end_extra(bus)``, if given, runs on the thread at the end and its value is ``record.extra``. A bus that never
-    goes quiet keeps a draining reader reading: it ends at the join timeout, recorded as :class:`ReaderHung`."""
+    goes quiet keeps a draining reader reading: it ends at the join timeout, recorded as :class:`ReaderHung`.
+    ``on_state`` as :func:`screen`'s. ``catch``: what the thread records (``Exception``; ``BaseException`` also
+    records a ``SystemExit`` or ``KeyboardInterrupt`` that ends it); a caught exception always ends the reader."""
 
     def __init__(self, name: str, bus, on_row=None, read_s: float = 0.05, on_missed: str = "stop",
-                 drain: bool = True, end_extra=None):
-        if on_missed not in ON_MISSED:
-            raise ReaderGuardError(f"on_missed {on_missed!r}: one of {', '.join(ON_MISSED)}")
+                 drain: bool = True, end_extra=None, on_state: str = "count", catch=Exception):
+        _check(on_missed, on_state)
         self.bus, self.read_s, self.on_missed, self.drain, self.end_extra = bus, read_s, on_missed, drain, end_extra
-        self.record = ReaderRecord(name)
+        self.on_state, self.catch = on_state, catch
+        self.record = ReaderRecord(name, on_state)
         self.rows_kept = []
         self._on_row = on_row if on_row is not None else self.rows_kept.append
         self._stop = threading.Event()
@@ -243,7 +262,7 @@ class GuardedReader:
 
     def _run(self):
         read_loop(self.bus, self.record, self._stop, self._on_row, read_s=self.read_s, on_missed=self.on_missed,
-                  drain=self.drain, end_extra=self.end_extra)
+                  drain=self.drain, end_extra=self.end_extra, catch=self.catch, on_state=self.on_state)
 
     def start(self) -> "GuardedReader":
         if self._th is not None:
@@ -299,10 +318,10 @@ def message_of(row: tuple) -> can.Message:
     return m
 
 
-def _child(bus, conn, stop_ev, name, read_s, batch_s, on_missed, drain, extract, end_extra):
+def _child(bus, conn, stop_ev, name, read_s, batch_s, on_missed, drain, extract, end_extra, on_state):
     """In the fork child: :func:`read_loop` over ``bus``, catching BaseException so the end is always sent; rows go
     in batches as ``("rows", [row, ...])`` every ``batch_s``, then ``("end", record dict)``."""
-    rec = ReaderRecord(name)
+    rec = ReaderRecord(name, on_state)
     st = {"batch": [], "t_next": time.monotonic() + batch_s}
 
     def on_row(m):
@@ -314,7 +333,7 @@ def _child(bus, conn, stop_ev, name, read_s, batch_s, on_missed, drain, extract,
             st["batch"] = []
             st["t_next"] = time.monotonic() + batch_s
     read_loop(bus, rec, stop_ev, on_row, read_s=read_s, on_missed=on_missed, drain=drain, end_extra=end_extra,
-              tick=tick, catch=BaseException)
+              tick=tick, catch=BaseException, on_state=on_state)
     try:
         if st["batch"]:
             conn.send(("rows", st["batch"]))
@@ -331,15 +350,15 @@ class ForkedReader:
     ``extract(msg)``, if given, runs in the child on each row and returns a small picklable dict; it crosses with the
     row and each item is set as an attribute of the rebuilt message (a project's per-frame stamps, say).
     ``end_extra(bus)``, if given, runs in the child after the drain; its value crosses in the end message as
-    ``record.extra`` (a bus's per-open stamp check, say). ``drain`` as :class:`GuardedReader`'s."""
+    ``record.extra`` (a bus's per-open stamp check, say). ``drain`` and ``on_state`` as :class:`GuardedReader`'s
+    (state rows cross the pipe as error-frame rows, with ``extract`` run on them)."""
 
     def __init__(self, name: str, bus, on_row=None, read_s: float = 0.05, on_missed: str = "stop",
-                 batch_s: float = BATCH_S, drain: bool = True, extract=None, end_extra=None):
-        if on_missed not in ON_MISSED:
-            raise ReaderGuardError(f"on_missed {on_missed!r}: one of {', '.join(ON_MISSED)}")
+                 batch_s: float = BATCH_S, drain: bool = True, extract=None, end_extra=None, on_state: str = "count"):
+        _check(on_missed, on_state)
         self.name, self.bus, self.read_s, self.on_missed, self.batch_s = name, bus, read_s, on_missed, batch_s
-        self.drain, self.extract, self.end_extra = drain, extract, end_extra
-        self.record = ReaderRecord(name)
+        self.drain, self.extract, self.end_extra, self.on_state = drain, extract, end_extra, on_state
+        self.record = ReaderRecord(name, on_state)
         self.rows_kept = []
         self._on_row = on_row if on_row is not None else self.rows_kept.append
         self.info = {"pid": None, "batches": 0, "exitcode": None}
@@ -361,7 +380,7 @@ class ForkedReader:
                 pass
         self._proc = ctx.Process(target=_child, args=(self.bus, child, self._stop, self.name, self.read_s,
                                                       self.batch_s, self.on_missed, self.drain, self.extract,
-                                                      self.end_extra),
+                                                      self.end_extra, self.on_state),
                                  name=f"reader {self.name}", daemon=True)
         self._proc.start()
         child.close()

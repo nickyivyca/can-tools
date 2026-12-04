@@ -44,8 +44,17 @@ def frames():
                                is_rx=False, channel="ch0")}
 
 
+RECV_MAX = 100_000                                  # recv calls per stand-in bus; the checks make a few hundred
+
+
 def _feed(bus, src, then, delay, zero_only):
+    calls = [0]
+
     def recv(timeout=None):
+        calls[0] += 1
+        if calls[0] > RECV_MAX:                     # a mutant reading on without end: quiet, so a stopped loop ends
+            time.sleep(min(timeout or 0, 0.01))
+            return None
         if delay:
             time.sleep(delay)
         if zero_only and timeout:                   # frames only for a non-blocking read (the drain after stop)
@@ -82,8 +91,10 @@ class OtherBus:
 
 
 def raises(exc):
+    """A callable raising a new copy of exc on each call. Re-raising one object adds to its traceback each time, so
+    a mutant that catches and reads on would grow memory without end (2026-12-02: about 63 GiB)."""
     def f():
-        raise exc
+        raise type(exc)(*exc.args)
     return f
 
 
@@ -422,9 +433,152 @@ def test_forked_reader_refusals():
         raise AssertionError("an unknown on_missed taken")
 
 
+# ------------------------------------------------------------------ on_state and catch (2026-12-02)
+
+def test_screen_row_mode_returns_state_rows_and_still_counts_them():
+    F = frames()
+    bus = pcan_bus([])
+    rec = R.ReaderRecord("x")
+    for k in ("warning", "passive", "active"):
+        assert R.screen(bus, F[k], rec, on_state="row") is F[k], k
+    assert rec.rows == 3 and rec.states == 3 and len(rec.state_log) == 3, rec
+    assert R.screen(bus, F["warning"], None, on_state="row") is F["warning"]
+    assert R.screen(bus, F["frame"], rec, on_state="row") is F["frame"] and rec.rows == 4 and rec.states == 3
+
+
+def test_screen_count_mode_is_unchanged_and_an_unknown_on_state_is_refused():
+    F = frames()
+    bus = pcan_bus([])
+    rec = R.ReaderRecord("x")
+    for k in ("warning", "passive", "active"):
+        assert R.screen(bus, F[k], rec) is None, k
+    assert rec.rows == 0 and rec.states == 3, rec
+    for msg in (None, F["warning"]):
+        try:
+            R.screen(bus, msg, rec, on_state="rows")
+        except R.ReaderGuardError as e:
+            assert "on_state" in str(e) and "count, row" in str(e), str(e)
+        else:
+            raise AssertionError("on_state='rows' taken")
+
+
+def test_row_mode_leaves_missed_frames_to_on_missed():
+    F = frames()
+    bus = pcan_bus([])
+    for k, why in (("overrun", "frames lost"), ("restarted", "a restart after bus-off")):
+        try:
+            R.screen(bus, F[k], R.ReaderRecord("x"), on_state="row")
+        except R.MissedFrames as e:
+            assert e.why == why, (k, e.why)
+        else:
+            raise AssertionError(f"{k} did not stop the reader in row mode")
+        rec = R.ReaderRecord("x")
+        assert R.screen(bus, F[k], rec, on_missed="mark", on_state="row") is F[k] and rec.missed == why
+        assert rec.states == 0, "a missed-frames frame is not a state row"
+    rec = R.ReaderRecord("x")
+    assert R.screen(bus, F["ack"], rec, on_state="row") is F["ack"] and rec.states == 0
+
+
+def test_guarded_reader_row_mode_keeps_state_rows_in_read_order():
+    F = frames()
+    src = [F["frame"], F["warning"], F["ext"], F["passive"]]
+    r = R.GuardedReader("w", pcan_bus(list(src)), read_s=0.01, on_state="row")
+    assert r.record.on_state == "row", "named before the start"
+    r.start()
+    time.sleep(0.1)
+    r.stop()
+    assert r.join(3.0)
+    assert len(r.rows_kept) == 4 and all(a is b for a, b in zip(r.rows_kept, src)), r.rows_kept
+    assert r.record.rows == 4 and r.record.states == 2 and r.record.on_state == "row", r.record
+
+
+def test_forked_reader_row_mode_ships_state_rows_with_extract():
+    F = frames()
+    r, ended = _forked(pcan_bus([F["frame"], F["warning"], F["ext"], F["passive"]]), on_state="row",
+                       extract=lambda m: {"tag": m.arbitration_id})
+    assert ended and [m.is_error_frame for m in r.rows_kept] == [False, True, False, True], r.rows_kept
+    assert [m.tag for m in r.rows_kept] == [m.arbitration_id for m in r.rows_kept], "extract on every row"
+    assert r.record.on_state == "row" and r.record.states == 2 and r.record.rows == 4, r.record
+    r2, ended2 = _forked(pcan_bus([F["frame"], F["warning"]]))
+    assert ended2 and len(r2.rows_kept) == 1 and r2.record.on_state == "count" and r2.record.states == 1, r2.record
+
+
+def test_readers_refuse_an_unknown_on_state_before_starting():
+    for make in (lambda: R.GuardedReader("w", pcan_bus([]), on_state="all"),
+                 lambda: R.ForkedReader("w", pcan_bus([]), on_state="all")):
+        try:
+            make()
+        except R.ReaderGuardError as e:
+            assert "on_state" in str(e), str(e)
+        else:
+            raise AssertionError("on_state='all' taken")
+    rec = R.ReaderRecord("x")
+    try:
+        R.read_loop(pcan_bus([]), rec, threading.Event(), lambda m: None, on_state="all")
+    except R.ReaderGuardError:
+        pass
+    else:
+        raise AssertionError("read_loop took on_state='all'")
+
+
+def test_guarded_reader_catch_base_exception_records_it_and_ends():
+    F = frames()
+    bus = pcan_bus([F["frame"], raises(SystemExit("bye")), F["ext"], F["frame"]])
+    r = R.GuardedReader("w", bus, read_s=0.01, catch=BaseException).start()
+    time.sleep(0.1)
+    r.stop()
+    assert r.join(3.0)
+    assert r.record.error == "SystemExit: bye" and r.record.exc_type == "SystemExit", r.record
+    assert len(r.rows_kept) == 1 and len(bus.left) == 2, "recorded, then the reader ended: nothing read after it"
+
+    def end(bus):
+        raise KeyboardInterrupt("at the end")
+    r2 = R.GuardedReader("w", pcan_bus([F["frame"]]), read_s=0.01, catch=BaseException, end_extra=end).start()
+    time.sleep(0.05)
+    r2.stop()
+    assert r2.join(3.0) and r2.record.error == "KeyboardInterrupt: at the end", r2.record
+
+
+def test_guarded_reader_default_catch_leaves_a_base_exception_unrecorded():
+    F = frames()
+    bus = pcan_bus([F["frame"], raises(SystemExit("bye")), F["ext"]])
+    r = R.GuardedReader("w", bus, read_s=0.01).start()
+    time.sleep(0.1)
+    r.stop()
+    assert r.join(3.0) and not r.is_alive(), "the thread ended"
+    assert r.record.error is None and len(r.rows_kept) == 1, r.record
+
+
+def test_the_record_names_its_on_state():
+    assert R.ReaderRecord("x").on_state == "count"
+    assert R.GuardedReader("w", pcan_bus([])).record.on_state == "count"
+    rec = R.ReaderRecord("x")
+    rec.on_state = "row"
+    back = R.ReaderRecord.from_dict(json.loads(json.dumps(rec.as_dict())))
+    assert back.on_state == "row", back.as_dict()
+    rec2 = R.ReaderRecord("y")
+    stop = threading.Event()
+    stop.set()
+    R.read_loop(pcan_bus([]), rec2, stop, lambda m: None, on_state="row")
+    assert rec2.on_state == "row", "read_loop names the mode it ran with"
+
+
 # ------------------------------------------------------------------ runner and can-fail
 
 MUTANTS = [
+    ("reader_guard", '            if on_state == "count":\n                return None', '            if True:\n                return None'),
+    ("reader_guard", '            if on_state == "count":\n                return None', '            if False:\n                return None'),
+    ("reader_guard", '    if on_state not in ON_STATE:\n        raise', '    if False:\n        raise'),
+    ("reader_guard", '    rec.on_state = on_state\n', '    pass\n'),
+    ("reader_guard", '        self.on_state, self.catch = on_state, catch\n        self.record = ReaderRecord(name, on_state)',
+     '        self.on_state, self.catch = on_state, catch\n        self.record = ReaderRecord(name)'),
+    ("reader_guard", '        self.on_state, self.catch = on_state, catch\n', '        self.on_state, self.catch = "count", catch\n'),
+    ("reader_guard", 'catch=self.catch, on_state=self.on_state)', 'catch=Exception, on_state=self.on_state)'),
+    ("reader_guard", 'catch=self.catch, on_state=self.on_state)', 'catch=self.catch, on_state="count")'),
+    ("reader_guard", '              tick=tick, catch=BaseException, on_state=on_state)', '              tick=tick, catch=BaseException, on_state="count")'),
+    ("reader_guard", 'self.end_extra, self.on_state),', 'self.end_extra, "count"),'),
+    ("reader_guard", '            m = bus.recv(0.0 if stopping else read_s)\n',
+     '            try:\n                m = bus.recv(0.0 if stopping else read_s)\n            except catch as exc:\n                rec.record(exc)\n                continue\n'),
     ("reader_guard", '    if _errors.lost_frames(msg):\n        return "frames lost"',
      '    if False:\n        return "frames lost"'),
     ("reader_guard", '    if state == "busoff":', '    if state == "busoff!":'),
@@ -433,8 +587,8 @@ MUTANTS = [
      '            if False:\n                note'),
     ("reader_guard", '        elif not _layer.bus_error(bus, msg):', '        elif False:'),
     ("reader_guard", '        elif not _layer.bus_error(bus, msg):', '        elif True:'),
-    ("reader_guard", '                rec.note_state(_errors.decode(msg).state)\n            return None',
-     '                rec.note_state(_errors.decode(msg).state)\n            return msg'),
+    ("reader_guard", '                rec.note_state(_errors.decode(msg).state)\n            if on_state == "count":\n                return None',
+     '                rec.note_state(_errors.decode(msg).state)\n            if on_state == "count":\n                return msg'),
     ("reader_guard", '        self.states += 1\n', '        pass\n'),
     ("reader_guard", '        if len(self.state_log) < STATE_LOG_MAX:', '        if True:'),
     ("reader_guard", '                rec.note_missed(why)\n', '                pass\n'),
@@ -453,7 +607,7 @@ MUTANTS = [
      '        if False:\n            self.record.record(ReaderHung'),
     ("reader_guard", '            if m is None and stopping:\n                break',
      '            if stopping:\n                break'),
-    ("reader_guard", '              tick=tick, catch=BaseException)', '              tick=tick, catch=Exception)'),
+    ("reader_guard", '              tick=tick, catch=BaseException, on_state', '              tick=tick, catch=Exception, on_state'),
     ("reader_guard", '        if st["batch"]:\n            conn.send(("rows", st["batch"]))\n        conn.send',
      '        if False:\n            conn.send(("rows", st["batch"]))\n        conn.send'),
     ("reader_guard", '                if not self._ended:\n                    self.record.record(ReaderLost',
@@ -476,8 +630,8 @@ MUTANTS = [
     ("reader_guard", '    return row + (extra,)', '    return row'),
     ("reader_guard", 'st["batch"].append(row_of(m, extract))', 'st["batch"].append(row_of(m))'),
     ("reader_guard", 'self.on_missed, self.drain, self.extract,', 'self.on_missed, True, self.extract,'),
-    ("reader_guard", 'drain=self.drain, end_extra=self.end_extra)', 'drain=True, end_extra=self.end_extra)'),
-    ("reader_guard", '"rows", "extra")', '"rows")'),
+    ("reader_guard", 'drain=self.drain, end_extra=self.end_extra, catch', 'drain=True, end_extra=self.end_extra, catch'),
+    ("reader_guard", '"rows", "extra", "on_state")', '"rows", "on_state")'),
     ("reader_guard", '                if child.error is None and self.record.error is not None:',
      '                if False:'),
     ("reader_guard", '                except Exception as exc:         # noqa: BLE001  a row the parent could not take: recorded, read on\n                    self.record.record(exc)',
