@@ -152,6 +152,11 @@ Two options (gen-inhibit reviewer, 2026-12-02, approved by both ESP reviewers): 
 record names the mode (`record.on_state`, also across the pipe); `GuardedReader(catch=BaseException)` records a
 `SystemExit` or `KeyboardInterrupt` that ends the thread (a caught exception always ends the reader). The defaults,
 `"count"` and `Exception`, are as before.
+`ForkedReader`'s child reads on a thread of its own and sends from its main thread (gen-inhibit tester, 2026-12-04,
+approved by both ESP reviewers): a send that blocks because the parent is slow no longer stops the reads, so the
+socket buffer no longer overflows unseen at full-bus rate. Rows wait in the child with no cap, so `join`'s timeout
+must cover the backlog at stop. `.info` gains `pending_max` (the most rows the child held), `rows_sent` and
+`rows_received`. `read_loop(halt=)` ends the loop before its next read, with no drain.
 No VOID lines or verdicts: those stay in each project.
 
 **`canbench.echo_watch`, own-echo accounting on a SocketCAN bus** (same request and approval): `EchoWatch(bus,

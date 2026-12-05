@@ -563,6 +563,149 @@ def test_the_record_names_its_on_state():
     assert rec2.on_state == "row", "read_loop names the mode it ran with"
 
 
+# ------------------------------------------------------------------ the fork child reads on while a send blocks (2026-12-04)
+
+RATE_FPS, RATE_S, RATE_CAP, HOLD_S = 5000, 1.5, 1000, 0.7      # the bus holds 0.2 s of frames; the parent is held 0.7 s
+
+
+def rate_bus(fps=RATE_FPS, seconds=RATE_S, cap=RATE_CAP):
+    """A CanbenchPcanBus stand-in that models a socket buffer: frame k (a 4-byte sequence number) arrives at k/fps s
+    after the first read; the bus holds at most cap frames and counts each one that arrives while it is full as
+    dropped; recv returns the oldest held frame. bus.st: arrived, dropped, returned and the time of the last frame
+    returned. Its state lives in the process that reads it (the fork child), so end_extra=rate_extra carries it."""
+    import collections
+    st = {"t0": None, "n": int(fps * seconds), "arrived": 0, "dropped": 0, "returned": 0, "last_t": None}
+    held = collections.deque()
+
+    def recv(timeout=None):
+        now = time.monotonic()
+        if st["t0"] is None:
+            st["t0"] = now
+        due = min(st["n"], int((now - st["t0"]) * fps) + 1)
+        while st["arrived"] < due:
+            if len(held) < cap:
+                held.append(st["arrived"])
+            else:
+                st["dropped"] += 1
+            st["arrived"] += 1
+        if held:
+            st["returned"] += 1
+            st["last_t"] = now
+            return can.Message(timestamp=now, arbitration_id=0x100, data=held.popleft().to_bytes(4, "big"),
+                               is_extended_id=False, is_rx=True, channel="ch0")
+        time.sleep(min(timeout or 0, 0.001))
+        return None
+    b = pcan_bus([])
+    b.recv, b.st = recv, st
+    return b
+
+
+def rate_extra(bus):
+    return {k: bus.st[k] for k in ("n", "arrived", "dropped", "returned", "last_t")}
+
+
+def held_on_row(rows, hold_s=HOLD_S):
+    """The parent's receiver, held hold_s on its first row (a busy parent), so the pipe fills."""
+    def on_row(m):
+        if not rows:
+            time.sleep(hold_s)
+        rows.append(int.from_bytes(bytes(m.data), "big"))
+    return on_row
+
+
+def test_forked_reader_reads_on_at_full_rate_while_the_parent_is_held():
+    rows = []
+    n = int(RATE_FPS * RATE_S)
+    r = R.ForkedReader("full rate", rate_bus(), on_row=held_on_row(rows), read_s=0.01, batch_s=0.02,
+                       end_extra=rate_extra).start()
+    t_end = time.monotonic() + RATE_S + 5.0
+    while len(rows) < n and time.monotonic() < t_end:
+        time.sleep(0.01)
+    before_stop = len(rows)
+    r.stop()
+    assert r.join(5.0), r.record
+    x = r.record.extra
+    assert x is not None and x["arrived"] == n, x
+    assert x["dropped"] == 0, f"the bus dropped {x['dropped']} frames while the parent was held"
+    assert rows == list(range(n)), f"{len(rows)} rows of {n}, first gap at {next((i for i, v in enumerate(rows) if v != i), None)}"
+    assert before_stop == n, f"only {before_stop} of {n} rows reached the parent before stop: sent while reading"
+    assert r.info["rows_sent"] == r.info["rows_received"] == n == x["returned"], r.info
+    assert r.info["pending_max"] > RATE_CAP, f"pending_max {r.info['pending_max']}: rows waited in the bus, not the child"
+    assert r.record.error is None and r.record.rows == n, r.record
+
+
+def test_forked_reader_no_drain_at_full_rate_sends_every_row_read_and_none_after_stop():
+    rows = []
+    r = R.ForkedReader("hold12", rate_bus(seconds=4.0), on_row=held_on_row(rows, 0.5), read_s=0.01, batch_s=0.02,
+                       drain=False, end_extra=rate_extra).start()
+    time.sleep(1.0)
+    t_stop = time.monotonic()
+    r.stop()
+    assert r.join(5.0), r.record
+    x = r.record.extra
+    assert x["dropped"] == 0, x
+    assert x["returned"] > RATE_FPS * 0.8 and rows == list(range(x["returned"])), (len(rows), x)
+    assert r.info["rows_sent"] == r.info["rows_received"] == x["returned"], (r.info, x)
+    assert x["last_t"] <= t_stop + 0.05, f"a frame read {x['last_t'] - t_stop:.3f} s after stop"
+    assert x["arrived"] < x["n"], "stopped before the bus ran out"
+
+
+class _Conn:
+    """A stand-in pipe end: the first send raises fail; the others are kept."""
+    def __init__(self, fail):
+        self.fail, self.sent, self.closed = fail, [], False
+
+    def send(self, msg):
+        if self.fail is not None:
+            exc, self.fail = self.fail, None
+            raise exc
+        self.sent.append(msg)
+
+    def close(self):
+        self.closed = True
+
+
+def test_fork_child_halts_its_reader_on_a_send_that_fails():
+    F = frames()
+    for fail in (BrokenPipeError(32, "Broken pipe"), KeyboardInterrupt("ctrl-c")):
+        bus = pcan_bus([], then=lambda: F["frame"], delay=0.002)
+        calls = [0]
+        recv = bus.recv
+
+        def counted(timeout=None, recv=recv, calls=calls):
+            calls[0] += 1
+            return recv(timeout)
+        bus.recv = counted
+        conn = _Conn(fail)
+        stop = threading.Event()
+        backstop = threading.Timer(3.0, stop.set)  # a mutant that never halts or never sends still ends, after 3 s
+        backstop.start()
+        raised = None
+        try:
+            R._child(bus, conn, stop, "w", 0.01, 0.02, "stop", False, None, None, "count")
+        except BaseException as exc:                # noqa: BLE001  a KeyboardInterrupt must not end the run
+            raised = exc
+        n = calls[0]
+        time.sleep(0.05)
+        read_on = calls[0] - n
+        stop.set()
+        backstop.cancel()
+        assert raised is None, f"{type(fail).__name__}: _child raised {raised!r}"
+        assert read_on <= 1, f"{type(fail).__name__}: the reader read on ({read_on} more reads)"
+        assert conn.closed and conn.sent and conn.sent[-1][0] == "end", conn.sent
+        end = R.ReaderRecord.from_dict(conn.sent[-1][1])
+        assert end.exc_type == type(fail).__name__ and end.error.startswith(type(fail).__name__), end.as_dict()
+        info = conn.sent[-1][2]
+        assert info["rows_sent"] == sum(len(b) for k, b, *_ in conn.sent if k == "rows"), info
+
+
+def test_forked_reader_info_counts_rows_both_ends():
+    F = frames()
+    r, ended = _forked(pcan_bus([F["frame"]] * 30))
+    assert ended and len(r.rows_kept) == 30, r.record
+    assert r.info["rows_sent"] == r.info["rows_received"] == 30 and 1 <= r.info["pending_max"] <= 30, r.info
+
+
 # ------------------------------------------------------------------ runner and can-fail
 
 MUTANTS = [
@@ -575,7 +718,7 @@ MUTANTS = [
     ("reader_guard", '        self.on_state, self.catch = on_state, catch\n', '        self.on_state, self.catch = "count", catch\n'),
     ("reader_guard", 'catch=self.catch, on_state=self.on_state)', 'catch=Exception, on_state=self.on_state)'),
     ("reader_guard", 'catch=self.catch, on_state=self.on_state)', 'catch=self.catch, on_state="count")'),
-    ("reader_guard", '              tick=tick, catch=BaseException, on_state=on_state)', '              tick=tick, catch=BaseException, on_state="count")'),
+    ("reader_guard", 'catch=BaseException, on_state=on_state, halt=halt))', 'catch=BaseException, on_state="count", halt=halt))'),
     ("reader_guard", 'self.end_extra, self.on_state),', 'self.end_extra, "count"),'),
     ("reader_guard", '            m = bus.recv(0.0 if stopping else read_s)\n',
      '            try:\n                m = bus.recv(0.0 if stopping else read_s)\n            except catch as exc:\n                rec.record(exc)\n                continue\n'),
@@ -607,9 +750,7 @@ MUTANTS = [
      '        if False:\n            self.record.record(ReaderHung'),
     ("reader_guard", '            if m is None and stopping:\n                break',
      '            if stopping:\n                break'),
-    ("reader_guard", '              tick=tick, catch=BaseException, on_state', '              tick=tick, catch=Exception, on_state'),
-    ("reader_guard", '        if st["batch"]:\n            conn.send(("rows", st["batch"]))\n        conn.send',
-     '        if False:\n            conn.send(("rows", st["batch"]))\n        conn.send'),
+    ("reader_guard", 'catch=BaseException, on_state=on_state, halt=halt))', 'catch=Exception, on_state=on_state, halt=halt))'),
     ("reader_guard", '                if not self._ended:\n                    self.record.record(ReaderLost',
      '                if False:\n                    self.record.record(ReaderLost'),
     ("reader_guard", '                self.record = child\n', '                pass\n'),
@@ -628,7 +769,7 @@ MUTANTS = [
     ("reader_guard", '            setattr(m, k, v)', '            pass'),
     ("reader_guard", '    if not isinstance(extra, dict):', '    if False:'),
     ("reader_guard", '    return row + (extra,)', '    return row'),
-    ("reader_guard", 'st["batch"].append(row_of(m, extract))', 'st["batch"].append(row_of(m))'),
+    ("reader_guard", '        row = row_of(m, extract)', '        row = row_of(m)'),
     ("reader_guard", 'self.on_missed, self.drain, self.extract,', 'self.on_missed, True, self.extract,'),
     ("reader_guard", 'drain=self.drain, end_extra=self.end_extra, catch', 'drain=True, end_extra=self.end_extra, catch'),
     ("reader_guard", '"rows", "extra", "on_state")', '"rows", "on_state")'),
@@ -636,6 +777,18 @@ MUTANTS = [
      '                if False:'),
     ("reader_guard", '                except Exception as exc:         # noqa: BLE001  a row the parent could not take: recorded, read on\n                    self.record.record(exc)',
      '                except Exception as exc:         # noqa: BLE001  a row the parent could not take: recorded, read on\n                    pass'),
+    # the fork child's sender (2026-12-04)
+    ("reader_guard", '            batch, st["batch"] = st["batch"], []\n        if batch:\n            conn.send(("rows", batch))\n            st["rows_sent"] += len(batch)',
+     '            batch, st["batch"] = st["batch"], []\n            if batch:\n                conn.send(("rows", batch))\n                st["rows_sent"] += len(batch)'),
+    ("reader_guard", '            st["batch"].append(row)\n', '            conn.send(("rows", [row]))\n'),
+    ("reader_guard", '            th.join(batch_s)\n            send_held()\n', '            th.join(batch_s)\n'),
+    ("reader_guard", '            if halt is not None and halt.is_set():\n                break', '            if False:\n                break'),
+    ("reader_guard", '        halt.set()\n', '        pass\n'),
+    ("reader_guard", '        rec.record(exc)\n        halt.set()', '        halt.set()'),
+    ("reader_guard", '                st["pending_max"] = len(st["batch"])', '                pass'),
+    ("reader_guard", '            st["rows_sent"] += len(batch)', '            pass'),
+    ("reader_guard", '                self.info["rows_received"] += len(body)', '                pass'),
+    ("reader_guard", '                    self.info.update(msg[2])', '                    pass'),
 ]
 
 

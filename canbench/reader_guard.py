@@ -210,17 +210,21 @@ def guard(rec: ReaderRecord, stop, step, catch=Exception) -> None:
 
 
 def read_loop(bus, rec: ReaderRecord, stop, on_row, *, read_s: float = 0.05, on_missed: str = "stop",
-              drain: bool = True, end_extra=None, tick=None, catch=Exception, on_state: str = "count") -> None:
+              drain: bool = True, end_extra=None, tick=None, catch=Exception, on_state: str = "count",
+              halt=None) -> None:
     """The readers' loop: ``screen(bus, bus.recv(read_s), rec, on_missed)`` until ``stop`` is set, each row to
     ``on_row(msg)``; with ``drain``, after stop it reads on with ``recv(0.0)`` until a read comes back empty (frames
     already queued at stop are read, not dropped). The first exception of ``catch`` is recorded and ends the loop.
     Then ``end_extra(bus)``, if given, is run and its value kept in ``rec.extra`` (an exception there is recorded
     too). ``tick()``, if given, runs after every read (the fork child's batching). ``on_state`` goes to
-    :func:`screen` and into ``rec.on_state``."""
+    :func:`screen` and into ``rec.on_state``. ``halt``, an event, if given and set, ends the loop before its next read,
+    with no drain (the fork child's sender stopping its reader)."""
     _check(on_missed, on_state)
     rec.on_state = on_state
     try:
         while True:
+            if halt is not None and halt.is_set():
+                break
             stopping = stop.is_set()
             if stopping and not drain:
                 break
@@ -319,25 +323,46 @@ def message_of(row: tuple) -> can.Message:
 
 
 def _child(bus, conn, stop_ev, name, read_s, batch_s, on_missed, drain, extract, end_extra, on_state):
-    """In the fork child: :func:`read_loop` over ``bus``, catching BaseException so the end is always sent; rows go
-    in batches as ``("rows", [row, ...])`` every ``batch_s``, then ``("end", record dict)``."""
+    """In the fork child: :func:`read_loop` over ``bus`` on a reader thread, catching BaseException, each row added to
+    a list; the child's main thread sends that list as ``("rows", [row, ...])`` every ``batch_s``, then the rows left
+    and ``("end", record dict, {"pending_max": n, "rows_sent": n})``. The reader never touches the pipe, so a send
+    that blocks (the parent slow to read) does not stop the reads: the rows wait here, not in the socket buffer.
+    Under the lock the sender only swaps the list for an empty one; it pickles and sends outside it. A BaseException
+    on the sender (a failed send, a signal) is recorded and halts the reader, with no drain; the end is still sent if
+    the pipe takes it."""
     rec = ReaderRecord(name, on_state)
-    st = {"batch": [], "t_next": time.monotonic() + batch_s}
+    lock = threading.Lock()
+    halt = threading.Event()
+    st = {"batch": [], "pending_max": 0, "rows_sent": 0}
 
     def on_row(m):
-        st["batch"].append(row_of(m, extract))
+        row = row_of(m, extract)
+        with lock:
+            st["batch"].append(row)
+            if len(st["batch"]) > st["pending_max"]:
+                st["pending_max"] = len(st["batch"])
 
-    def tick():
-        if st["batch"] and time.monotonic() >= st["t_next"]:
-            conn.send(("rows", st["batch"]))
-            st["batch"] = []
-            st["t_next"] = time.monotonic() + batch_s
-    read_loop(bus, rec, stop_ev, on_row, read_s=read_s, on_missed=on_missed, drain=drain, end_extra=end_extra,
-              tick=tick, catch=BaseException, on_state=on_state)
+    def send_held():
+        with lock:
+            batch, st["batch"] = st["batch"], []
+        if batch:
+            conn.send(("rows", batch))
+            st["rows_sent"] += len(batch)
+    th = threading.Thread(target=read_loop, args=(bus, rec, stop_ev, on_row), name=f"reader {name}", daemon=True,
+                          kwargs=dict(read_s=read_s, on_missed=on_missed, drain=drain, end_extra=end_extra,
+                                      catch=BaseException, on_state=on_state, halt=halt))
     try:
-        if st["batch"]:
-            conn.send(("rows", st["batch"]))
-        conn.send(("end", rec.as_dict()))
+        th.start()
+        while th.is_alive():
+            th.join(batch_s)
+            send_held()
+    except BaseException as exc:                # noqa: BLE001  recorded; the end is still sent
+        rec.record(exc)
+        halt.set()
+        th.join(read_s + 1.0)
+    try:
+        send_held()
+        conn.send(("end", rec.as_dict(), {"pending_max": st["pending_max"], "rows_sent": st["rows_sent"]}))
     finally:
         conn.close()
 
@@ -351,7 +376,11 @@ class ForkedReader:
     row and each item is set as an attribute of the rebuilt message (a project's per-frame stamps, say).
     ``end_extra(bus)``, if given, runs in the child after the drain; its value crosses in the end message as
     ``record.extra`` (a bus's per-open stamp check, say). ``drain`` and ``on_state`` as :class:`GuardedReader`'s
-    (state rows cross the pipe as error-frame rows, with ``extract`` run on them)."""
+    (state rows cross the pipe as error-frame rows, with ``extract`` run on them).
+    The child reads on while the parent is slow to take its rows: they wait in the child's memory, with no cap. So the
+    ``join`` timeout must cover the backlog at stop, or the child is killed as :class:`ReaderHung` (rows not lost
+    unseen). ``.info`` after the end: ``pending_max``, the most rows the child held at once; ``rows_sent``, the rows
+    it sent; ``rows_received``, the rows that reached the parent (equal to ``rows_sent`` when none was lost)."""
 
     def __init__(self, name: str, bus, on_row=None, read_s: float = 0.05, on_missed: str = "stop",
                  batch_s: float = BATCH_S, drain: bool = True, extract=None, end_extra=None, on_state: str = "count"):
@@ -361,7 +390,8 @@ class ForkedReader:
         self.record = ReaderRecord(name, on_state)
         self.rows_kept = []
         self._on_row = on_row if on_row is not None else self.rows_kept.append
-        self.info = {"pid": None, "batches": 0, "exitcode": None}
+        self.info = {"pid": None, "batches": 0, "exitcode": None, "pending_max": None, "rows_sent": None,
+                     "rows_received": 0}
         self._proc = self._recv_th = self._conn = self._stop = None
         self._ended = False
 
@@ -393,14 +423,16 @@ class ForkedReader:
     def _receive(self):
         while True:
             try:
-                kind, body = self._conn.recv()
+                msg = self._conn.recv()
             except (EOFError, OSError) as e:
                 if not self._ended:
                     self.record.record(ReaderLost(f"the {self.name} reader child ended without its end message "
                                                   f"({type(e).__name__})"))
                 return
+            kind, body = msg[0], msg[1]
             if kind == "rows":
                 self.info["batches"] += 1
+                self.info["rows_received"] += len(body)
                 try:
                     for row in body:
                         self._on_row(message_of(row))
@@ -412,6 +444,8 @@ class ForkedReader:
                     for k in ("error", "exc_type", "t", "t_perf"):
                         setattr(child, k, getattr(self.record, k))
                 self.record = child
+                if len(msg) > 2:
+                    self.info.update(msg[2])
                 self._ended = True
                 return
 
