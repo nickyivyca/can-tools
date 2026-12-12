@@ -240,7 +240,10 @@ canbench/
                  plus `Start time (UTC)` / `Start time (local)` comment lines (owner ruling 2026-11-13)
   logio.py       log read/write: content-detected reading, candump writing (.trc: trcwriter); capture_start (a capture's start, utc or local basis, from its format's parser)
   replay.py      loading a capture for replay: _T segments chained on their capture starts (any format that states one; utc and local not mixed), buses by anchors, what is not sent; per-bus send failures (SendStats), the wait on a full SocketCAN queue (send_waiting, ENOBUFS); the send pacer (pace, PaceResult, looped; 2026-11-21)
-  parsers/       stdlib log readers (BUSMASTER, candump, TRC 1.0-2.1, ASC, SavvyCAN); parsers.md
+  parsers/       stdlib log readers (BUSMASTER, candump, TRC 1.0-2.1, ASC, SavvyCAN), each also from gzip; parsers.md
+  archive/       the CAN log archive (2026-12-12, reverse-it tools/plans/canbench-archive.md): lines.py, TRC 2.1
+                 and BUSMASTER to a Segment (frames, events, residue, tail) and back byte for byte, stdlib only;
+                 ArchiveError(code) for a file it does not take (another format or TRC version, CAN FD, DEC mode)
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
   profiles.py    vehicle-profile .ini loader              (Phase 2)
