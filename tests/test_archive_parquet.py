@@ -131,6 +131,21 @@ def test_trc_truncated_tail_and_empty_file():
     assert A.paths(out, "seg")[1].exists(), "the events file is written with 0 rows"
 
 
+def test_a_cut_last_line_that_parses_is_the_tail_not_a_frame():
+    cut = b"     10         4.000 DT  2     0647 Rx -  8    00 64 64 00 64 64 04"     # 7 of 8 bytes, no line end
+    src = write(F.trc(tail=cut), "c.trc")
+    out = tmp()
+    summ = A.convert(src, out, "seg")
+    assert summ["truncated"] and summ["tail_is_frame"] and summ["frames"] == 5, summ
+    assert A.verify(src, out, "seg") == {"check_a": True, "check_b": "PASS", "frames": 5, "events": 4}
+    from canbench.parsers import parse_file
+    assert len([r for r in parse_file(src) if r.dlc == 8 and len(r.data) == 7]) == 1, "the text parse yields it"
+    summ, _out = full(F.trc(tail=b"     10         4.000 DT  1     03"), "n.trc")
+    assert summ["truncated"] and not summ["tail_is_frame"], summ
+    summ, _out = full(F.trc(), "w.trc")
+    assert not summ["truncated"] and not summ["tail_is_frame"]
+
+
 def test_gzip_source():
     raw = F.trc()
     src = write(gzip.compress(raw), "g.trc.gz")
@@ -165,6 +180,19 @@ def test_busmaster_err_first_record_is_the_time_origin():
     assert err["ts_us"] == FIRST_US and err["id"] == 0x20000004 and err["dir"] == "Rx" and err["chan"] == 1
     assert [r["ts_us"] - FIRST_US for r in rows] == [-30000, -20000, -10000], [r["ts_us"] for r in rows]
     assert summ["first_ts_us"] == FIRST_US - 30000
+
+
+def test_busmaster_second_session_is_refused():
+    block = [b"***[STOP LOGGING SESSION]***", b"***[START LOGGING SESSION]***",
+             b"***START DATE AND TIME 8:1:2025 20:16:11:392***", b"***HEX***", b"00:00:00:0100 Rx 1 0x308 s 2 07 08"]
+    try:
+        A.convert(write(F.bm(F.BM_ANDROID[:2] + block), "two.log"), tmp(), "seg", first_us=FIRST_US)
+    except L.ArchiveError as e:
+        assert e.code == "busmaster_sessions" and "START DATE AND TIME" in str(e), e
+    else:
+        raise AssertionError("two sessions converted with one first_us")
+    summ, _out = full(F.bm(F.BM_ANDROID[:2] + block[:2] + F.BM_ANDROID[4:]), "one.log", first_us=FIRST_US)
+    assert summ["frames"] == 4, "session lines without a new start time are residue, as before"
 
 
 def test_busmaster_android_and_laptop_styles():
@@ -277,6 +305,11 @@ MUTANTS = [
     ('            "start_written": tb["start_written"], "start_corrected_us": tb["start_corrected_us"],',
      '            "start_written": tb["start_written"], "start_corrected_us": None,'),
     ('    if first_us is None:\n        raise', '    if first_us is None:\n        first_us = 0\n    if False:\n        raise'),
+    ("            if _BM_SESSION_START.match(line.strip()):", "            if False:"),
+    ("    if tail:                                         # the tail is kept verbatim", "    if False:                                         # the tail is kept verbatim"),
+    ('    recs = _parse_text(seg.header + seg.tail + seg.style["eol"], seg.fmt)',
+     '    recs = _parse_text(seg.tail + seg.style["eol"], seg.fmt)'),
+    ('            "tail_is_frame": _tail_is_frame(seg),', '            "tail_is_frame": bool(seg.tail),'),
 ]
 
 

@@ -44,10 +44,6 @@ FIXTURES = {
     "bm_android": (F.bm([b"16:51:58:0300 Rx 1 0x20000004 ERR 8 00 00 08 00 00 00 00 00"] + F.BM_ANDROID, end=F.BM_END),
                    "a.log", {"first_us": FIRST_US}),
     "bm_laptop": (F.bm(F.BM_LAPTOP, eol=b"\r\n"), "l.log", {"first_us": FIRST_US}),
-    "bm_sessions": (F.bm(F.BM_ANDROID[:2] + [b"***[STOP LOGGING SESSION]***", b"***[START LOGGING SESSION]***",
-                                             b"***START DATE AND TIME 12:2:2025 17:00:00:000***", b"***HEX***",
-                                             b"00:00:00:0100 Rx 1 0x308 s 2 07 08"] + F.BM_ANDROID[4:]),
-                    "s.log", {"first_us": FIRST_US}),
     "bm_inferred": (F.bm([b"16:51:58:0000 Rx 1 0x004 s 8 00 04 00 00 00 00 00 00",
                           b"16:51:58:0100 Rx 1 0x004 s 8 12 34 56 78 9A BC DE F0",
                           b"16:51:58:0200 Rx 1 0x308 s 2 01 02",
@@ -111,7 +107,7 @@ def test_detect_format_and_a_misnamed_parquet_file():
 # ------------------------------------------------------------------ utc
 
 def test_utc_on_an_archive_is_each_lines_ts_us():
-    for key in ("trc", "trc_rr_first", "bm_android", "bm_sessions"):
+    for key in ("trc", "trc_rr_first", "bm_android", "bm_laptop"):
         src, (fp, _ep) = pair(key)
         out, name = RD.segment_of(fp)
         rows = [r for k, r in A.records(out, name)]

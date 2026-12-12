@@ -30,6 +30,9 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
+import shutil
+import tempfile
 from pathlib import Path
 
 import pyarrow as pa
@@ -43,6 +46,7 @@ META_KEY = b"canbench.archive"
 WRITE_KW = dict(compression="zstd", compression_level=9, row_group_size=1_048_576, use_dictionary=False)
 _DELTA = ("ts_us", "n_off", "k", "line", "pos", "n")
 _BM_UNIT_US = 100                                   # a BUSMASTER tick is 0.1 ms
+_BM_SESSION_START = re.compile(rb"^\*\*\*START DATE AND TIME", re.IGNORECASE)
 
 
 def _b2s(b: bytes | None):
@@ -193,6 +197,10 @@ def convert(src, out_dir, name, *, start_us=None, start_reason=None, first_us=No
     a file the archive does not take, or with no time base (``time_base``)."""
     raw, text = read_source(src)
     seg = L.split(text)
+    if seg.fmt == "busmaster":
+        for pos, line in seg.residue:
+            if _BM_SESSION_START.match(line.strip()):
+                raise L.ArchiveError("busmaster_sessions", f"body line {pos}: {line[:60]!r}")
     tb = _time_base(seg, src, start_us, start_reason, first_us, tz)
     frames, order = _frames_table(seg, tb)
     events = _events_table(seg, tb)
@@ -218,6 +226,7 @@ def convert(src, out_dir, name, *, start_us=None, start_reason=None, first_us=No
             "first_ts_us": min(all_ts) if all_ts else None, "last_ts_us": max(all_ts) if all_ts else None,
             "order": order, "overrides": len(seg.overrides), "residue": len(seg.residue),
             "truncated": bool(seg.tail or seg.tail_nuls), "tail_len": len(seg.tail), "tail_nuls": seg.tail_nuls,
+            "tail_is_frame": _tail_is_frame(seg),
             "start_written": tb["start_written"], "start_corrected_us": tb["start_corrected_us"],
             "start_reason": tb["start_reason"], "style": meta["style"], "source_sha256": src_sha,
             "source_size": len(raw), "text_sha256": text_sha, "frames_path": str(fp), "events_path": str(ep),
@@ -294,15 +303,43 @@ def records(out_dir, name):
     return [(kind, row) for _pos, kind, row in merged]
 
 
+def _parse_text(text: bytes, fmt: str, **opts) -> list:
+    """``parse_file()`` on ``text``, through a temp file that is removed at once."""
+    from ..parsers import parse_file
+    d = Path(tempfile.mkdtemp(prefix="canbench-archive-verify-"))
+    try:
+        p = d / ("t.trc" if fmt == "trc21" else "t.log")
+        p.write_bytes(text)
+        return list(parse_file(p, **opts))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _tail_is_frame(seg: L.Segment) -> bool:
+    """True if the partial last line, alone after the header, parses as a frame (a cut write that a text parser
+    still yields, with what data it has); the catalog keeps it beside the truncated flag."""
+    if not seg.tail.strip():
+        return False
+    from ..parsers import CANFrame
+    recs = _parse_text(seg.header + seg.tail + seg.style["eol"], seg.fmt)
+    return any(isinstance(r, CANFrame) for r in recs)
+
+
 def verify(src, out_dir, name) -> dict:
     """Check A: the rebuild has the log text's SHA-256. Check B: ``parse_file(src, include_events=True)`` and the
     archive give the same frames and events in file order, with the same fields and the same time from the first
-    record to the microsecond. Returns ``{"check_a": bool, "check_b": "PASS" or "FAIL: ...", "frames": n,
+    record to the microsecond. A truncated file is compared without its tail, which the archive keeps verbatim, not
+    as a record (``parse_file()`` on the archive still yields what the text does). Returns ``{"check_a": bool, "check_b": "PASS" or "FAIL: ...", "frames": n,
     "events": n}``."""
     from ..parsers import CANEvent, parse_file
     _raw, text = read_source(src)
     ok_a = hashlib.sha256(rebuild(out_dir, name)).hexdigest() == hashlib.sha256(text).hexdigest()
-    ref = list(parse_file(src, include_events=True))
+    meta = read_meta(out_dir, name)
+    tail = _s2b(meta["tail"]) + b"\0" * meta["tail_nuls"]
+    if tail:                                         # the tail is kept verbatim, not as a record: compare without it
+        ref = _parse_text(text[: len(text) - len(tail)], meta["format"], include_events=True)
+    else:
+        ref = list(parse_file(src, include_events=True))
     got = records(out_dir, name)
     out = {"check_a": ok_a, "frames": sum(k == "frame" for k, _ in got), "events": sum(k == "event" for k, _ in got)}
     if len(ref) != len(got):

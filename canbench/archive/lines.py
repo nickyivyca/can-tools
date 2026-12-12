@@ -38,6 +38,8 @@ REASONS = {
     "trc_columns": "a TRC 2.1 $COLUMNS other than N,O,T,B,I,d,R,L,D",
     "can_fd": "a CAN FD frame (more than 8 data bytes, or a TRC FD type)",
     "busmaster_dec": "a BUSMASTER log in DEC mode",
+    "busmaster_sessions": "a BUSMASTER log with a second logging session in its body (one first-record instant "
+                          "cannot place both sessions)",
     "time_base": "no time base: a TRC $STARTTIME missing or local with no zone given, or a BUSMASTER file "
                  "without the instant of its first record",
 }
