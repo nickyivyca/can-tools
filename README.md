@@ -244,6 +244,9 @@ canbench/
   archive/       the CAN log archive (2026-12-12, reverse-it tools/plans/canbench-archive.md): lines.py, TRC 2.1
                  and BUSMASTER to a Segment (frames, events, residue, tail) and back byte for byte, stdlib only;
                  ArchiveError(code) for a file it does not take (another format or TRC version, CAN FD, DEC mode)
+                 parquet.py (needs pyarrow, imported only there): convert a log to <name>.frames.parquet and
+                 <name>.events.parquet (ts_us absolute UTC; the TRC start, a corrected start, or the BUSMASTER
+                 first-record instant the caller gives), rebuild it, verify it against parse_file(); load, records
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
   profiles.py    vehicle-profile .ini loader              (Phase 2)

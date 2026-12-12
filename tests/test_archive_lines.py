@@ -160,7 +160,7 @@ def test_busmaster_android_style():
     assert seg.n_frames == 5 and seg.overrides == {} and seg.header == BM_HEAD
     assert seg.frames["t"][:3] == [607180000, 607180100, 607180200] and seg.frames["n"] == [None] * 5
     (ev,) = seg.events
-    assert (ev["pos"], ev["rtype"], ev["id"], ev["bus"], ev["dir"]) == (3, "ERR", 0x20000004, 1, "Rx")
+    assert (ev["pos"], ev["rtype"], ev["id"], ev["chan"], ev["dir"]) == (3, "ERR", 0x20000004, 1, "Rx")
     assert ev["data"] == bytes.fromhex("0000080000000000") and ev["t"] == 607180300
     assert [p for p, _ in seg.residue] == [6, 7, 8], seg.residue
 
@@ -274,8 +274,8 @@ MUTANTS = [
     ("    if not cols or cols.group(1) != TRC_COLUMNS:", "    if not cols:"),
     ("    if typ in _TRC_FD_TYPES:", "    if False:"),
     ("    ext = len(toks[4]) > 4 or aid > 0x7FF", "    ext = aid > 0x7FF"),
-    ('        seg.events.append(dict(pos=i, n=n, t=us, bus=bus, rtype=typ.decode(), id=None,',
-     '        seg.events.append(dict(pos=i, n=n, t=us, bus=bus, rtype="ER", id=None,'),
+    ('        seg.events.append(dict(pos=i, n=n, t=us, chan=bus, rtype=typ.decode(), id=None,',
+     '        seg.events.append(dict(pos=i, n=n, t=us, chan=bus, rtype="ER", id=None,'),
     ("        return\n    if typ != b\"DT\" or len(toks) < 8", "        pass\n    if typ != b\"DT\" or len(toks) < 8"),
     ("            votes[k] += bm_line(st, *f) == text", "            votes[k] += 1"),
     ('for tr in (False, True) for em in (b" ", b""))', 'for tr in (False, True) for em in (b"", b" "))'),

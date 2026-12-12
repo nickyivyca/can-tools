@@ -16,7 +16,8 @@ What a Segment holds:
   ``ext``, ``tx``, ``dlc``, ``data``. Every line that parses as a data frame has its row, also one that does not
   re-format to the same bytes; that line's text is then in ``overrides`` (line -> bytes) for the rebuild only.
 - ``events``: one row per error or event line (TRC ``ER``, ``ST``, ``EC``, ``EV``; BUSMASTER ``ERR``): ``pos``,
-  ``n``, ``t``, ``bus``, ``rtype``, ``dir``, ``id`` (the BUSMASTER error-class mask; None for TRC), ``data``,
+  ``n``, ``t``, ``chan`` (the channel as written), ``rtype``, ``dir``, ``id`` (the BUSMASTER error-class mask;
+  None for TRC), ``data``,
   ``text`` (``EV`` text), and ``line_text`` (the line verbatim, which the rebuild uses).
 - ``residue``: every other body line (a comment, a BUSMASTER end or session line, a TRC ``RR`` request), verbatim
   with its position.
@@ -37,10 +38,12 @@ REASONS = {
     "trc_columns": "a TRC 2.1 $COLUMNS other than N,O,T,B,I,d,R,L,D",
     "can_fd": "a CAN FD frame (more than 8 data bytes, or a TRC FD type)",
     "busmaster_dec": "a BUSMASTER log in DEC mode",
+    "time_base": "no time base: a TRC $STARTTIME missing or local with no zone given, or a BUSMASTER file "
+                 "without the instant of its first record",
 }
 
 FRAME_COLUMNS = ("line", "n", "t", "chan", "id", "ext", "tx", "dlc", "data")
-EVENT_COLUMNS = ("pos", "n", "t", "bus", "rtype", "dir", "id", "data", "text", "line_text")
+EVENT_COLUMNS = ("pos", "n", "t", "chan", "rtype", "dir", "id", "data", "text", "line_text")
 TRC_COLUMNS = b"N,O,T,B,I,d,R,L,D"
 _TRC_FD_TYPES = {b"FD", b"FB", b"FE", b"BI"}
 _TRC_EVENT_TYPES = {b"ER", b"ST", b"EC", b"EV"}
@@ -188,13 +191,13 @@ def _trc_record(seg: Segment, i: int, text: bytes) -> None:
     bus = int(b) if b.isdigit() else None
     if typ == b"EV":
         parts = text.split(None, 4)
-        seg.events.append(dict(pos=i, n=n, t=us, bus=bus, rtype="EV", dir=None, id=None, data=b"",
+        seg.events.append(dict(pos=i, n=n, t=us, chan=bus, rtype="EV", dir=None, id=None, data=b"",
                                text=(parts[4] if len(parts) > 4 else b"").decode("utf-8", "replace"),
                                line_text=text))
         return
     if typ in _TRC_EVENT_TYPES:
         data = _hex_bytes(toks[8:]) if len(toks) >= 8 else b""
-        seg.events.append(dict(pos=i, n=n, t=us, bus=bus, rtype=typ.decode(), id=None,
+        seg.events.append(dict(pos=i, n=n, t=us, chan=bus, rtype=typ.decode(), id=None,
                                dir=toks[5].decode() if len(toks) > 5 and toks[5] in (b"Rx", b"Tx") else None,
                                data=data if data is not None else b"", text=None, line_text=text))
         return
@@ -294,7 +297,7 @@ def _bm(raw: bytes) -> Segment:
         m = _BM_ERR.match(text)
         if m:
             mask = m.group(7)
-            seg.events.append(dict(pos=i, n=None, t=_bm_ticks(m), bus=int(m.group(6)), rtype="ERR",
+            seg.events.append(dict(pos=i, n=None, t=_bm_ticks(m), chan=int(m.group(6)), rtype="ERR",
                                    dir="Tx" if m.group(5).lower() == b"tx" else "Rx",
                                    id=int(mask, 16) if mask[:2].lower() == b"0x" else int(mask),
                                    data=_hex_bytes(m.group(9).split()) or b"", text=None, line_text=text))
