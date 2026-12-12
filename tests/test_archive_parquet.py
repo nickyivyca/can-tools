@@ -1,7 +1,7 @@
 """canbench.archive.parquet: convert a log to its frames and events Parquet files, rebuild it byte for byte, and
 verify it against parse_file().
 
-Needs pyarrow (on madhouse-debian: ~/venvs/can-archive/bin/python). Without it this file prints SKIP and exits 0.
+Needs pyarrow: run it with a Python that has it. Without pyarrow this file prints SKIP and exits 0.
 Synthetic fixtures only (those of test_archive_lines.py and a few more), written to temp folders.
 
 Run standalone:
