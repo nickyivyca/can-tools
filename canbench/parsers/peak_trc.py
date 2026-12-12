@@ -116,6 +116,24 @@ def start_time(path: Path | str) -> float | None:
     return st.seconds if st else None
 
 
+def utc_shift(path: Path | str) -> float | None:
+    """Seconds to add to ``parse_file(path, absolute=True)`` times to get UTC epoch seconds: the start instant
+    minus the day seconds that absolute mode adds. None unless ``$STARTTIME`` is ``utc`` (written by canbench or
+    the Android loggers); a local start needs the recording machine's zone."""
+    st = trc_start(path)
+    if st is None or st.basis != UTC:
+        return None
+    with open_log_text(path) as fh:
+        for line in fh:
+            s = line.strip()
+            if s and not s.startswith(";"):
+                break
+            m = _STARTTIME_RE.match(s)
+            if m:
+                return st.instant_ns() / 1e9 - (float(m.group(1)) % 1.0) * 86400.0
+    return None
+
+
 def start_local(path: Path | str):
     """``(datetime with its UTC offset, IANA zone name or None)`` from the header's
     ``;   Start time (local): 2026-11-13T08:54:10.697-08:00 America/Los_Angeles`` line,
@@ -219,7 +237,9 @@ class PeakTrcParser(BaseParser):
         t_origin: float | None = None
 
         with open_log_text(path) as fh:
-            for raw_line in fh:
+            # self.line_no: the raw line (0-based) of the record just yielded, which the archive reader
+            # uses to map a record back to its line.
+            for self.line_no, raw_line in enumerate(fh):
                 line = raw_line.strip()
                 if not line:
                     continue

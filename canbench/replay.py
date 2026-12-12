@@ -44,6 +44,7 @@ from canbench.live.vehicle_configs import (
 from canbench.parsers import CANEvent, CANFrame, detect_format, parse_file
 from canbench.parsers.busmaster import BusmasterParser
 from canbench.parsers.peak_trc import PeakTrcParser
+from canbench.archive.reader import ArchiveParser
 
 _CHUNK_RE = re.compile(r"^(?P<prefix>.+_T)(?P<n>\d+)$")
 
@@ -176,7 +177,7 @@ def load_for_replay(paths, *, vehicle: Optional[str] = None, bus=None,
     if len(kinds) != 1:
         raise ReplayInputError("all input files must be one format")
     kind = kinds.pop()
-    own = kind in (BusmasterParser, PeakTrcParser)
+    own = kind in (BusmasterParser, PeakTrcParser, ArchiveParser)
     starts = {p: logio.capture_start(p) for p in files}
     if len(files) > 1:
         missing = [p.name for p, st in starts.items() if st is None]
@@ -201,7 +202,7 @@ def load_for_replay(paths, *, vehicle: Optional[str] = None, bus=None,
     per_file: List[tuple] = []          # (path, [(t, frame-like, channel)])
 
     if own:
-        load.fmt = "busmaster" if kind is BusmasterParser else "trc"
+        load.fmt = {BusmasterParser: "busmaster", PeakTrcParser: "trc"}.get(kind, "archive")
         for p in files:
             frames = []
             base = starts[p].seconds if starts[p] else 0.0

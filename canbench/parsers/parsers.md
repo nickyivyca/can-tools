@@ -30,6 +30,25 @@ as they read the plain log. The file is known as gzip by its magic bytes (`1f 8b
 `canbench.parsers.base.open_log_text`. A gzip stream cut short raises `EOFError` from the read that reaches the
 cut, so a cut upload is never parsed as a short log. Tests: `tests/test_parsers_gzip.py`.
 
+**Archive pairs (`canbench.archive`, 2026-12-12, reverse-it `tools/plans/canbench-archive.md` step 5):** a Parquet
+file (known by its `PAR1` magic bytes) is read by `canbench.archive.reader.ArchiveParser`; either file of a pair
+(`<name>.frames.parquet`, `<name>.events.parquet`) names the segment. `parse_file()` on it yields exactly what
+`parse_file()` on the original log yields, for every option, `absolute` included: it rebuilds the text into a temp
+file and runs the original format's parser on it (the temp file is removed when the parse ends, also on an early stop
+or an exception). **This is slower than parsing the text** (the rebuild plus the text parse: 10-12 s against 3-5 s
+for the text, measured 2026-12-12 on three 50 MB corpus logs);
+`mark_inferred_errors` on a BUSMASTER archive reads that rebuilt text once more. It exists so that every tool reads
+the archive unchanged; for speed use `canbench.archive.reader.load_ids()` (chosen ids, a channel, a time window,
+read with Parquet filters) or DuckDB on the `*.frames.parquet` files. The parsers set `line_no`, the raw line of the
+record just yielded, which the archive uses for `utc`.
+
+**`utc=True` (2026-12-12):** each record's time as UTC epoch seconds. On an archive, its line's `ts_us`. On text,
+only a TRC whose `$STARTTIME` is UTC (canbench and the Android loggers): the start instant minus the day seconds that
+absolute mode adds, plus the absolute time (`peak_trc.utc_shift`). Any other text raises `ValueError` saying why: a
+BUSMASTER start needs session classification (reverse-it `canre.utils.timebase.TimebaseIndex`), a local TRC start a
+zone. `utc` with `absolute` raises. `absolute` keeps its meaning on every input, so a merge of archive and text
+chunks by absolute time stays in order.
+
 **BUSMASTER DLC 0 frames (fixed 2026-12-12):** the Android writer writes `"$dlc $dataStr"`, so a frame with no data
 ends `s 0 `. The parser strips each line before matching, and its pattern needed whitespace after the DLC, so every
 DLC 0 frame was dropped. It now reads them. Found by the archive's step 3 parity check. Tests:

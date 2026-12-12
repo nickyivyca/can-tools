@@ -323,7 +323,9 @@ class BusmasterParser(BaseParser):
         session_epoch: float = 0.0  # set from ***START DATE AND TIME*** header
 
         with open_log_text(path) as fh:
-            for raw_line in fh:
+            # self.line_no: the raw line (0-based) of the record just yielded, which the archive reader
+            # uses to map a record back to its line.
+            for self.line_no, raw_line in enumerate(fh):
                 line = raw_line.strip()
                 if not line:
                     continue

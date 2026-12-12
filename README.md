@@ -247,6 +247,9 @@ canbench/
                  parquet.py (needs pyarrow, imported only there): convert a log to <name>.frames.parquet and
                  <name>.events.parquet (ts_us absolute UTC; the TRC start, a corrected start, or the BUSMASTER
                  first-record instant the caller gives), rebuild it, verify it against parse_file(); load, records
+                 reader.py: ArchiveParser, so parse_file(), detect_format(), capture_start, read_messages and
+                 replay take an archive pair (records identical to the original's, slower than the text);
+                 load_ids() the fast path; parse_file(utc=True) for UTC epoch times
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
   profiles.py    vehicle-profile .ini loader              (Phase 2)

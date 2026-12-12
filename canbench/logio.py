@@ -28,6 +28,7 @@ import can
 from canbench import parsers
 from canbench.parsers.busmaster import BusmasterParser, header_start
 from canbench.parsers.savvycan import SavvyCANParser
+from canbench.archive.reader import ArchiveParser
 from canbench.trcwriter import TRCWriter
 
 DEFAULT_SUFFIX = ".log"
@@ -79,7 +80,7 @@ def open_writer(path, append=False):
 
 
 # Content-detected formats read through canbench.parsers instead of python-can.
-_OWN_FORMATS = (BusmasterParser, SavvyCANParser)
+_OWN_FORMATS = (BusmasterParser, SavvyCANParser, ArchiveParser)
 
 def capture_start(path):
     """When the capture in ``path`` started, as a ``canbench.parsers.base.CaptureStart``,
@@ -154,6 +155,8 @@ def read_messages(path, include_errors=False):
     if isinstance(parser, BusmasterParser):
         base = busmaster_start(path) or 0.0
         frames = parser.parse_file(path, include_errors=include_errors)
+    elif isinstance(parser, ArchiveParser):     # UTC epoch seconds, as python-can formats give
+        frames = parser.parse_file(path, include_errors=include_errors, utc=True)
     else:
         frames = parser.parse_file(path)
     for fr in frames:

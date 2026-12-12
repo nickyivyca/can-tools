@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .base import BaseParser, CANEvent, CANFrame, open_log_text
+from ..archive.reader import ArchiveParser, is_archive
 from .busmaster import BusmasterParser
 from .candump import CandumpParser
 from .peak_trc import PeakTrcParser
@@ -61,6 +62,8 @@ def detect_format(path: Path | str) -> BaseParser:
         If the format could not be identified from the sample lines.
     """
     path = Path(path)
+    if is_archive(path):                 # a Parquet file: the archive (canbench.archive), by its magic bytes
+        return ArchiveParser()
     sample = _read_sample(path)
 
     for parser_cls in _PARSERS:
@@ -77,7 +80,7 @@ def detect_format(path: Path | str) -> BaseParser:
 def parse_file(path: Path | str, *, absolute: bool = False,
                include_errors: bool = False, include_events: bool = False,
                mark_inferred_errors: bool = False,
-               ids=None, clock_ids=None) -> Iterator[CANFrame | CANEvent]:
+               ids=None, clock_ids=None, utc: bool = False) -> Iterator[CANFrame | CANEvent]:
     """Auto-detect format and parse a CAN log file, yielding CANFrame objects.
 
     This is the main convenience entry point. It combines ``detect_format``
@@ -117,6 +120,26 @@ def parse_file(path: Path | str, *, absolute: bool = False,
         Frames (and events, if asked for) in file order.
     """
     parser = detect_format(path)
+    if isinstance(parser, ArchiveParser):
+        yield from parser.parse_file(path, absolute=absolute, include_errors=include_errors,
+                                     include_events=include_events, mark_inferred_errors=mark_inferred_errors,
+                                     ids=ids, clock_ids=clock_ids, utc=utc)
+        return
+    if utc:
+        from .peak_trc import utc_shift
+        if absolute:
+            raise ValueError("utc and absolute are two meanings of time: ask for one")
+        shift = utc_shift(path) if isinstance(parser, PeakTrcParser) else None
+        if shift is None:
+            raise ValueError(f"utc=True needs a start that is a UTC instant: a TRC written by canbench or the "
+                             f"Android loggers, or an archive. {Path(path).name} is {type(parser).__name__}"
+                             f"{' with a local start (needs the zone)' if isinstance(parser, PeakTrcParser) else ''}"
+                             f"{'; a BUSMASTER start needs session classification (reverse-it canre TimebaseIndex)' if isinstance(parser, BusmasterParser) else ''}")
+        for rec in parse_file(path, absolute=True, include_errors=include_errors, include_events=include_events,
+                              mark_inferred_errors=mark_inferred_errors, ids=ids, clock_ids=clock_ids):
+            rec.timestamp += shift
+            yield rec
+        return
     if ids is not None or clock_ids is not None:
         if isinstance(parser, BusmasterParser):
             records = parser.parse_file(path, absolute=absolute, include_errors=include_errors,
