@@ -30,6 +30,11 @@ as they read the plain log. The file is known as gzip by its magic bytes (`1f 8b
 `canbench.parsers.base.open_log_text`. A gzip stream cut short raises `EOFError` from the read that reaches the
 cut, so a cut upload is never parsed as a short log. Tests: `tests/test_parsers_gzip.py`.
 
+**BUSMASTER DLC 0 frames (fixed 2026-12-12):** the Android writer writes `"$dlc $dataStr"`, so a frame with no data
+ends `s 0 `. The parser strips each line before matching, and its pattern needed whitespace after the DLC, so every
+DLC 0 frame was dropped. It now reads them. Found by the archive's step 3 parity check. Tests:
+`tests/test_parsers_busmaster_dlc0.py`.
+
 **Reading only some ids (BUSMASTER and PEAK TRC, 2026-11-13):** `parse_file(path, ids={...})`
 yields only frames of those ids, exactly as if the file had first been filtered down to
 them: other ids and non-frame lines never take part in the time origin or the BUSMASTER

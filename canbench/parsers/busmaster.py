@@ -53,8 +53,9 @@ _DATA_RE = re.compile(
     r"(\d+)\s+"                            # channel
     r"(0x[0-9A-Fa-f]+)\s+"                # arbitration ID
     r"([sx])\s+"                           # s=standard, x=extended
-    r"(\d+)\s+"                            # DLC
-    r"(.*)",                               # data bytes (space-separated hex)
+    r"(\d+)"                               # DLC
+    r"(?:\s+(.*)|$)",                      # data bytes (space-separated hex); none for DLC 0, as the
+                                           # line is stripped before the match (the Android writer's "0 ")
     re.IGNORECASE,
 )
 
@@ -428,7 +429,7 @@ class BusmasterParser(BaseParser):
                 dlc = int(dlc_str)
 
                 # Parse data bytes
-                data_tokens = data_str.split()
+                data_tokens = (data_str or "").split()
                 if hex_mode:
                     data_bytes = bytes(int(b, 16) for b in data_tokens[:dlc])
                 else:
