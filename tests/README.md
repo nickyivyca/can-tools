@@ -33,3 +33,6 @@ Every `udp_multicast` bus is opened through `canbench.buses.open_bus`, hop limit
 (`test_buses.py`). Tests that need buses kept apart give each its own port (47800-47999).
 
 _Test modules land here in Phase 2._
+
+`test_parsers_gzip.py` covers gzip-compressed logs in every `canbench.parsers` format (BUSMASTER, PEAK TRC 2.1, candump, Vector ASC, SavvyCAN CSV), on synthetic fixtures: the same records from `<log>.gz` as from the plain log, with `absolute`, events and error frames, `ids=`, `BusmasterParser.scan_ids`, `capture_start`, `channel_adapters` and `start_local`; gzip known by its magic bytes, not its name; a cut gzip raising `EOFError`; a byte that is not UTF-8 replaced in both paths. `--can-fail` runs each of 18 mutants (each file open put back to a plain `open`, the magic test, the replacement of bad bytes) on a mutated copy of the package in a child process; each must make a check fail.
+

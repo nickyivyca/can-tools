@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterator
 
-from .base import BaseParser, CANEvent, CANFrame
+from .base import BaseParser, CANEvent, CANFrame, open_log_text
 from .busmaster import BusmasterParser
 from .candump import CandumpParser
 from .peak_trc import PeakTrcParser
@@ -32,7 +32,7 @@ _SAMPLE_LINES = 20  # number of non-empty lines to read for detection
 def _read_sample(path: Path, max_lines: int = _SAMPLE_LINES) -> list[str]:
     """Read up to *max_lines* non-empty lines from the beginning of *path*."""
     lines: list[str] = []
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for raw_line in fh:
             stripped = raw_line.strip()
             if stripped:

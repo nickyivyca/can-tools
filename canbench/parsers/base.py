@@ -2,12 +2,27 @@
 from __future__ import annotations
 
 import calendar
+import gzip
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo
+
+
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def open_log_text(path, newline=None):
+    """Open a text log for reading as the parsers do (UTF-8, undecodable bytes replaced). A gzip file (by its magic
+    bytes, not its name) is read through gzip, so ``<log>.gz`` parses as the plain log does; a gzip stream cut short
+    raises ``EOFError`` from the read that reaches the cut."""
+    with open(path, "rb") as fh:
+        magic = fh.read(2)
+    if magic == GZIP_MAGIC:
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace", newline=newline)
+    return open(path, "r", encoding="utf-8", errors="replace", newline=newline)
 
 
 @dataclass(slots=True)

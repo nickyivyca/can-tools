@@ -30,7 +30,7 @@ from pathlib import Path
 from collections import Counter
 from typing import Iterator
 
-from .base import UTC, BaseParser, CANEvent, CANFrame, CaptureStart
+from .base import UTC, BaseParser, CANEvent, CANFrame, CaptureStart, open_log_text
 
 CAN_ERR_FLAG = 0x20000000
 CAN_EFF_MASK = 0x1FFFFFFF
@@ -71,7 +71,7 @@ def first_frame_start(path: Path | str) -> CaptureStart | None:
     """The first line's ``(epoch)`` as a ``utc`` :class:`CaptureStart` (searched in the
     first 64 lines), or None. ``seconds`` is the timestamp as written, parsed as a float;
     ``wall`` is exact to the microsecond (from the digits, not the float)."""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for i, line in enumerate(fh):
             if i >= _START_LINES:
                 break
@@ -127,7 +127,7 @@ class CandumpParser(BaseParser):
         t_origin: float | None = None
         self.skipped = Counter()
 
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open_log_text(path) as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line or line.startswith("#"):

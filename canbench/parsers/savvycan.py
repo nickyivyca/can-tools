@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Iterator
 
-from .base import BaseParser, CANFrame
+from .base import BaseParser, CANFrame, open_log_text
 
 # Expected header tokens (case-insensitive substring matches)
 _HEADER_TOKENS = {"time", "stamp", "id", "bus", "len", "d1"}
@@ -82,7 +82,7 @@ class SavvyCANParser(BaseParser):
         path = Path(path)
         t_origin: float | None = None
 
-        with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        with open_log_text(path, newline="") as fh:
             # Peek at the first non-empty line to decide if there's a header
             first_line = ""
             for first_line in fh:

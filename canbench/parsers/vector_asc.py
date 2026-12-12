@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
-from .base import LOCAL, BaseParser, CANFrame, CaptureStart, wall_start
+from .base import LOCAL, BaseParser, CANFrame, CaptureStart, wall_start, open_log_text
 
 # Data line: <timestamp> <channel> <id> <dir> d <dlc> [bytes...]
 # Handles both standard and CODACAN-style ASC.
@@ -53,7 +53,7 @@ def date_start(path: Path | str) -> CaptureStart | None:
     """The ``date Sat Mar 08 04:14:24 PM 2025`` header line as a ``local``
     :class:`CaptureStart` (12- or 24-hour, with or without fractional seconds; English
     day and month names), searched in the first 64 lines; None if absent or unparsed."""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for i, line in enumerate(fh):
             if i >= _START_LINES:
                 break
@@ -100,7 +100,7 @@ class VectorAscParser(BaseParser):
         path = Path(path)
         t_origin: float | None = None
 
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open_log_text(path) as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:

@@ -24,6 +24,12 @@ Non-frame lines (error frames, controller status, error counters, user events) c
 `CANEvent` records only when asked for, `parse_file(path, include_events=True)`, interleaved
 with the frames in file order; test with `isinstance(rec, CANFrame)`.
 
+**gzip-compressed logs (2026-12-12, reverse-it `tools/plans/canbench-archive.md` step 2):** every parser here, and
+the header readers (`logio.capture_start`, `busmaster.channel_adapters`, `peak_trc.start_local`), read a gzip file
+as they read the plain log. The file is known as gzip by its magic bytes (`1f 8b`), not its name, through
+`canbench.parsers.base.open_log_text`. A gzip stream cut short raises `EOFError` from the read that reaches the
+cut, so a cut upload is never parsed as a short log. Tests: `tests/test_parsers_gzip.py`.
+
 **Reading only some ids (BUSMASTER and PEAK TRC, 2026-11-13):** `parse_file(path, ids={...})`
 yields only frames of those ids, exactly as if the file had first been filtered down to
 them: other ids and non-frame lines never take part in the time origin or the BUSMASTER

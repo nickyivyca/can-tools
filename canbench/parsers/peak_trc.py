@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from .base import LOCAL, UTC, BaseParser, CANEvent, CANFrame, CaptureStart, id_filter_sets
+from .base import LOCAL, UTC, BaseParser, CANEvent, CANFrame, CaptureStart, id_filter_sets, open_log_text
 
 _VERSION_RE = re.compile(r";\$FILEVERSION\s*=\s*([\d.]+)", re.IGNORECASE)
 _STARTTIME_RE = re.compile(r";\$STARTTIME\s*=\s*([\d.]+)", re.IGNORECASE)
@@ -70,7 +70,7 @@ def trc_start(path: Path | str) -> CaptureStart | None:
     """
     days = None
     tagged = False
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for line in fh:
             s = line.strip()
             if s and not s.startswith(";"):
@@ -122,7 +122,7 @@ def start_local(path: Path | str):
     which canbench's TRC writer and the Android loggers write (2026-11-13); None if
     the file has none (a PEAK-written file, or an older canbench one) or it does not parse."""
     from datetime import datetime
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for line in fh:
             s = line.strip()
             if s and not s.startswith(";"):
@@ -218,7 +218,7 @@ class PeakTrcParser(BaseParser):
         day_seconds = 0.0
         t_origin: float | None = None
 
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open_log_text(path) as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:

@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
-from .base import LOCAL, BaseParser, CANEvent, CANFrame, CaptureStart, id_filter_sets, wall_start
+from .base import LOCAL, BaseParser, CANEvent, CANFrame, CaptureStart, id_filter_sets, wall_start, open_log_text
 
 # Matches a BUSMASTER data line (not a header/metadata line).
 # Groups: timestamp, tx/rx, channel, id, type, dlc, remaining data bytes
@@ -141,7 +141,7 @@ def channel_adapters(path: Path | str) -> dict[int, str]:
     ``***CHANNEL 1 - Innomaker - 500000 bps***`` (the Android logger's form).
     Reads only up to the first data line; empty if the header names none."""
     out: dict[int, str] = {}
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line:
@@ -167,7 +167,7 @@ _HEADER_START_LINES = 64
 def header_start(path: Path | str) -> CaptureStart | None:
     """The ``***START DATE AND TIME***`` header as a ``local`` :class:`CaptureStart`
     (searched in the first 64 lines), or None if there is none or its date is invalid."""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open_log_text(path) as fh:
         for i, line in enumerate(fh):
             if i >= _HEADER_START_LINES:
                 break
@@ -242,7 +242,7 @@ class BusmasterParser(BaseParser):
         channel_ids: dict[int, set] = {}
         channel_counts: dict[int, int] = {}
         last_ts_str = ""
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open_log_text(path) as fh:
             for raw_line in fh:
                 if not raw_line or raw_line[0] == "*":
                     continue
@@ -321,7 +321,7 @@ class BusmasterParser(BaseParser):
         day_offset: float = 0.0
         session_epoch: float = 0.0  # set from ***START DATE AND TIME*** header
 
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open_log_text(path) as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:
