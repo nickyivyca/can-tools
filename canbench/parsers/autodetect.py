@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .base import BaseParser, CANEvent, CANFrame, open_log_text
-from ..archive.reader import ArchiveParser, is_archive
+from ..archive import reader as _archive_reader   # the module, not its names: reader imports this package
 from .busmaster import BusmasterParser
 from .candump import CandumpParser
 from .peak_trc import PeakTrcParser
@@ -62,8 +62,8 @@ def detect_format(path: Path | str) -> BaseParser:
         If the format could not be identified from the sample lines.
     """
     path = Path(path)
-    if is_archive(path):                 # a Parquet file: the archive (canbench.archive), by its magic bytes
-        return ArchiveParser()
+    if _archive_reader.is_archive(path):                 # a Parquet file: the archive (canbench.archive), by its magic bytes
+        return _archive_reader.ArchiveParser()
     sample = _read_sample(path)
 
     for parser_cls in _PARSERS:
@@ -120,7 +120,7 @@ def parse_file(path: Path | str, *, absolute: bool = False,
         Frames (and events, if asked for) in file order.
     """
     parser = detect_format(path)
-    if isinstance(parser, ArchiveParser):
+    if isinstance(parser, _archive_reader.ArchiveParser):
         yield from parser.parse_file(path, absolute=absolute, include_errors=include_errors,
                                      include_events=include_events, mark_inferred_errors=mark_inferred_errors,
                                      ids=ids, clock_ids=clock_ids, utc=utc)

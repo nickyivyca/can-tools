@@ -246,7 +246,10 @@ canbench/
                  ArchiveError(code) for a file it does not take (another format or TRC version, CAN FD, DEC mode)
                  parquet.py (needs pyarrow, imported only there): convert a log to <name>.frames.parquet and
                  <name>.events.parquet (ts_us absolute UTC; the TRC start, a corrected start, or the BUSMASTER
-                 first-record instant the caller gives), rebuild it, verify it against parse_file(); load, records
+                 first-record instant the caller gives), rebuild it, verify it against parse_file(); load, records.
+                 Streaming since 2026-12-14 (plan step 7): read in blocks and written in pieces of up to 4,194,304
+                 lines, each sorted in itself, so memory does not grow with the file; verify, iter_rebuild and
+                 walk work piece by piece; temp files go to tmp_dir, which must be on disk for a large file
                  reader.py: ArchiveParser, so parse_file(), detect_format(), capture_start, read_messages and
                  replay take an archive pair (records identical to the original's, slower than the text);
                  load_ids() the fast path; parse_file(utc=True) for UTC epoch times

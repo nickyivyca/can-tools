@@ -58,6 +58,12 @@ def full(raw, name, **kw):
     return summ, out
 
 
+def rewrite(fp, t):
+    """Write a changed frames table back, keeping the archive metadata."""
+    kv = {k: v for k, v in pq.read_metadata(fp).metadata.items() if k != b"ARROW:schema"}
+    pq.write_table(t.replace_schema_metadata(kv), fp)
+
+
 def frames_in_file_order(out):
     return pq.read_table(A.paths(out, "seg")[0]).to_pylist()
 
@@ -257,7 +263,7 @@ def test_verify_finds_a_changed_archive():
     d0 = t.column("d0").to_pylist()
     d0[0] ^= 1
     t = t.set_column(t.schema.get_field_index("d0"), "d0", pa.array(d0, pa.uint8()))
-    pq.write_table(t, fp)
+    rewrite(fp, t)
     v = A.verify(src, out, "seg")
     assert not v["check_a"] and v["check_b"].startswith("FAIL"), v
     A.convert(src, out, "seg")
@@ -265,7 +271,7 @@ def test_verify_finds_a_changed_archive():
     ts = t.column("ts_us").to_pylist()
     ts[1] += 1                                      # one frame 1 us late: same fields, other time
     t = t.set_column(t.schema.get_field_index("ts_us"), "ts_us", pa.array(ts, pa.int64()))
-    pq.write_table(t, fp)
+    rewrite(fp, t)
     v = A.verify(src, out, "seg")
     assert v["check_b"].startswith("FAIL"), v
 
@@ -278,38 +284,34 @@ MUTANTS = [
     ("            base = int(start_us)", "            base = written[\"us\"]"),
     ('            if st.basis == "utc" or tz is not None:', '            if True:'),
     ('        if ev["rtype"] == "ERR":', '        if False:'),
-    ("            if ts[j] == ts[j - 1]:\n                k[j] = k[j - 1] + 1", "            if ts[j] == ts[j - 1]:\n                k[j] = 0"),
-    ("    ordered = all(a <= b for a, b in zip(ts, ts[1:]))", "    ordered = True"),
-    ("    cols[\"line_text\"] = pa.array([seg.overrides.get(ln) for ln in f[\"line\"]], pa.binary())",
-     "    cols[\"line_text\"] = pa.array([None for ln in f[\"line\"]], pa.binary())"),
-    ('    cols["dlen_off"] = pa.array([len(d) - c for d, c in zip(f["data"], f["dlc"])], pa.int8())',
-     '    cols["dlen_off"] = pa.array([0 for d in f["data"]], pa.int8())'),
-    ('        cols["n_off"] = pa.array([nn - ln for nn, ln in zip(f["n"], f["line"])], pa.int32())',
-     '        cols["n_off"] = pa.array([1 for nn in f["n"]], pa.int32())'),
+    ("            if x == prev:\n                pk += 1", "            if x == prev:\n                pk = 0"),
+    ("                    ordered = False", "                    pass"),
+    ('pa.array([ov.get(ln) for ln in f["line"]], pa.binary())', 'pa.array([None for ln in f["line"]], pa.binary())'),
+    ('        cols["dlen_off"] = pa.array([len(d) - c for d, c in zip(f["data"], f["dlc"])], pa.int8())',
+     '        cols["dlen_off"] = pa.array([0 for d in f["data"]], pa.int8())'),
+    ('            cols["n_off"] = pa.array([nn - ln for nn, ln in zip(f["n"], f["line"])], pa.int32())',
+     '            cols["n_off"] = pa.array([1 for nn in f["n"]], pa.int32())'),
     ('                         chan=rr[2] if rr else None, rtype="RR" if rr else "LINE",',
      '                         chan=rr[2] if rr else None, rtype="LINE",'),
-    ('    return raw, (gzip.decompress(raw) if raw[:2] == b"\\x1f\\x8b" else raw)', '    return raw, raw'),
+    ('        gz = raw.read(2) == b"\\x1f\\x8b"', '        gz = False'),
     ('    rows.sort(key=lambda r: r["pos"])', '    pass'),
-    ('            "header": _b2s(seg.header), "tail": _b2s(seg.tail), "tail_nuls": seg.tail_nuls,',
-     '            "header": _b2s(seg.header), "tail": _b2s(seg.tail), "tail_nuls": 0,'),
-    ('        free = (p for p in range(meta["n_lines"]) if p not in taken)', '        free = iter(range(meta["n_lines"]))'),
-    ('        rows = [dict(r, data=r["data"][:r["dlc"]]) for r in rows]', '        pass'),
-    ('    merged += [(e["pos"], "event", e) for e in events if e["rtype"] not in ("LINE", "RR")]',
-     '    merged += [(e["pos"], "event", e) for e in events if e["rtype"] not in ("LINE",)]'),
+    ('"tail": _b2s(st.tail), "tail_nuls": st.tail_nuls,', '"tail": _b2s(st.tail), "tail_nuls": 0,'),
+    ('            if ev is not None and ev["pos"] == p:', '            if ev is not None and ev["pos"] == p + 1:'),
+    ('                row["data"] = row["data"][:row["dlc"]]', '                pass'),
+    ('        elif row["rtype"] not in ("LINE", "RR"):', '        elif row["rtype"] not in ("LINE",):'),
     ("        dt = round((r.timestamp - t0_ref) * 1e6) - (g[\"ts_us\"] - t0_got)", "        dt = 0"),
     ('                    == (g["id"], g["ext"], g["tx"], g["dlc"], g["data"], g["chan"]) and dt == 0)',
      '                    == (g["id"], g["ext"], g["tx"], g["dlc"], r.data, g["chan"]) and dt == 0)'),
-    ('    ok_a = hashlib.sha256(rebuild(out_dir, name)).hexdigest() == hashlib.sha256(text).hexdigest()', '    ok_a = True'),
-    ("    t = pa.table(cols).sort_by([(\"chan\", \"ascending\"), (\"id\", \"ascending\"), (\"ts_us\", \"ascending\"),",
-     "    t = pa.table(cols).sort_by([(\"ts_us\", \"ascending\"),"),
+    ('    out = {"check_a": h.hexdigest() == text_sha256(src)}', '    out = {"check_a": True}'),
+    ('        t = t.sort_by([("chan", "ascending"), ("id", "ascending"), ("ts_us", "ascending"), (order, "ascending")])',
+     '        t = t.sort_by([("ts_us", "ascending"), (order, "ascending")])'),
     ('            "start_written": tb["start_written"], "start_corrected_us": tb["start_corrected_us"],',
      '            "start_written": tb["start_written"], "start_corrected_us": None,'),
     ('    if first_us is None:\n        raise', '    if first_us is None:\n        first_us = 0\n    if False:\n        raise'),
-    ("            if _BM_SESSION_START.match(line.strip()):", "            if False:"),
-    ("    if tail:                                         # the tail is kept verbatim", "    if False:                                         # the tail is kept verbatim"),
-    ('    recs = _parse_text(seg.header + seg.tail + seg.style["eol"], seg.fmt)',
-     '    recs = _parse_text(seg.tail + seg.style["eol"], seg.fmt)'),
-    ('            "tail_is_frame": _tail_is_frame(seg),', '            "tail_is_frame": bool(seg.tail),'),
+    ("                            if _BM_SESSION_START.match(line.strip()):", "                            if False:"),
+    ('    recs = _parse_text(header + tail + eol, fmt, tmp_dir)', '    recs = _parse_text(tail + eol, fmt, tmp_dir)'),
+    ('            "tail_is_frame": _tail_is_frame(fmt, st.header, st.tail, st.style["eol"], tmp_dir),',
+     '            "tail_is_frame": bool(st.tail),'),
 ]
 
 

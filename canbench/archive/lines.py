@@ -26,11 +26,22 @@ What a Segment holds:
 
 A file this module does not take raises :class:`ArchiveError` with a reason ``code`` (see ``REASONS``); nothing is
 ever cut or dropped silently.
+
+Streaming (step 7 of the plan): :class:`Stream` reads a file in blocks and gives the body in batches of lines, each a
+``Segment`` that holds the rows of its own lines (``line0`` is its first body line), so memory does not grow with
+the file. :func:`split` is a :class:`Stream` read as one batch; there is one code path.
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import re
+from collections import deque
 from dataclasses import dataclass, field
+
+BLOCK = 8 << 20                             # bytes read at a time
+MAX_LINE = 64 << 20                         # a longer line, tail or header is refused (line_size)
+STYLE_SAMPLE = 20000                        # BUSMASTER body lines that vote on the writer style
 
 REASONS = {
     "format": "not a PEAK TRC or BUSMASTER log",
@@ -42,6 +53,7 @@ REASONS = {
                           "cannot place both sessions)",
     "time_base": "no time base: a TRC $STARTTIME missing or local with no zone given, or a BUSMASTER file "
                  "without the instant of its first record",
+    "line_size": "a line, partial last line or header over 64 MiB (not a text log)",
 }
 
 FRAME_COLUMNS = ("line", "n", "t", "chan", "id", "ext", "tx", "dlc", "data")
@@ -78,6 +90,7 @@ class Segment:
     residue: list = field(default_factory=list)
     tail: bytes = b""
     tail_nuls: int = 0
+    line0: int = 0                          # the first body line of a batch (0 for a whole file)
 
     @property
     def n_frames(self) -> int:
@@ -91,15 +104,60 @@ def _eol(raw: bytes) -> bytes:
     return b"\r\n" if b"\r\n" in raw[:65536] else b"\n"
 
 
-def _split_tail(raw: bytes, eol: bytes):
-    """(complete lines, partial line, NUL count)."""
-    end = raw.rfind(eol)
-    body, rest = (raw[:end], raw[end + len(eol):]) if end >= 0 else (b"", raw)
-    lines = body.split(eol) if end >= 0 else []
-    cut = rest.find(b"\0")
-    if cut >= 0 and rest[cut:].count(b"\0") == len(rest) - cut:
-        return lines, rest[:cut], len(rest) - cut
-    return lines, rest, 0
+class LineSource:
+    """The complete lines of a binary stream, split on the line end found in its first 64 KiB, read ``block`` bytes
+    at a time. After :meth:`lines` ends: ``tail`` (the bytes after the last line end) and ``tail_nuls``: if the tail
+    is text and then only NUL bytes, the NULs are counted, not kept (they are counted as they arrive, so a long NUL
+    run costs no memory); any other tail is kept whole with a count of 0. ``sha256`` and ``size`` cover every byte
+    read."""
+
+    def __init__(self, fh, block: int = BLOCK):
+        self._fh, self._block = fh, block
+        self.sha256, self.size = hashlib.sha256(), 0
+        first = b""
+        while len(first) < 65536:
+            d = self._read()
+            if not d:
+                break
+            first += d
+        self.first = first
+        self.eol = _eol(first)
+        self.tail, self.tail_nuls = None, 0
+
+    def _read(self) -> bytes:
+        d = self._fh.read(self._block)
+        if d:
+            self.sha256.update(d)
+            self.size += len(d)
+        return d
+
+    def lines(self):
+        eol = self.eol
+        rest, nuls = b"", 0                 # the partial line, without its trailing NUL run (counted in nuls)
+        data, self.first = self.first, None
+        while data:
+            if not data.strip(b"\0"):       # only NULs: count them
+                nuls += len(data)
+            else:
+                if len(rest) + nuls > MAX_LINE:
+                    raise ArchiveError("line_size", f"a line of over {len(rest) + nuls} bytes")
+                buf = rest + b"\0" * nuls + data
+                parts = buf.split(eol)
+                rest = parts.pop()
+                if len(buf) > MAX_LINE and parts and max(map(len, parts)) > MAX_LINE:
+                    raise ArchiveError("line_size", f"a line of {max(map(len, parts))} bytes")
+                yield from parts
+                kept = rest.rstrip(b"\0")
+                rest, nuls = kept, len(rest) - len(kept)
+                if len(rest) > MAX_LINE:
+                    raise ArchiveError("line_size", f"a line of over {len(rest)} bytes")
+            data = self._read()
+        if b"\0" in rest:                   # NULs inside the tail: kept whole
+            if len(rest) + nuls > MAX_LINE:
+                raise ArchiveError("line_size", f"a partial last line of {len(rest) + nuls} bytes")
+            self.tail, self.tail_nuls = rest + b"\0" * nuls, 0
+        else:
+            self.tail, self.tail_nuls = rest, nuls
 
 
 def _hex_bytes(tokens) -> bytes | None:
@@ -153,29 +211,15 @@ def _trc_us(tok: bytes) -> int | None:
     return -us if m.group(1) else us
 
 
-def _trc_header_end(lines) -> int:
-    h = 0
-    while h < len(lines) and lines[h].startswith(b";"):
-        h += 1
-    return h
-
-
-def _trc(raw: bytes) -> Segment:
-    eol = _eol(raw)
-    lines, tail, nuls = _split_tail(raw, eol)
-    head = b"\n".join(lines[:12]) + b"\n" + tail[:4096]
+def _trc_check(first: list, tail: bytes | None) -> None:
+    """The version and columns, from the first 12 lines, and the tail if the file has no more lines than that."""
+    head = b"\n".join(first[:12]) + b"\n" + (tail[:4096] if tail is not None else b"")
     ver = re.search(rb";\$FILEVERSION\s*=\s*([\d.]+)", head)
     if not ver or ver.group(1) != b"2.1":
         raise ArchiveError("trc_version", f"$FILEVERSION {ver.group(1).decode() if ver else 'missing'}")
     cols = re.search(rb";\$COLUMNS\s*=\s*([A-Za-z,]+)", head)
     if not cols or cols.group(1) != TRC_COLUMNS:
         raise ArchiveError("trc_columns", f"$COLUMNS {cols.group(1).decode() if cols else 'missing'}")
-    h = _trc_header_end(lines)
-    seg = Segment("trc21", {"eol": eol}, b"".join(ln + eol for ln in lines[:h]), len(lines) - h,
-                  tail=tail, tail_nuls=nuls)
-    for i, text in enumerate(lines[h:]):
-        _trc_record(seg, i, text)
-    return seg
 
 
 def _trc_record(seg: Segment, i: int, text: bytes) -> None:
@@ -277,37 +321,25 @@ def bm_style(lines, sample: int = 20000) -> dict:
     return dict(STYLES[max(range(len(STYLES)), key=lambda k: (votes[k], -k))])
 
 
-def _bm(raw: bytes) -> Segment:
-    eol = _eol(raw)
-    lines, tail, nuls = _split_tail(raw, eol)
-    h = 0
-    while h < len(lines) and not (_BM_DATA.match(lines[h]) or _BM_ERR.match(lines[h])):
-        if _BM_DEC.match(lines[h]):
-            raise ArchiveError("busmaster_dec", f"header line {h}")
-        h += 1
-    body = lines[h:]
-    style = dict(eol=eol, **bm_style(body))
-    seg = Segment("busmaster", style, b"".join(ln + eol for ln in lines[:h]), len(body), tail=tail, tail_nuls=nuls)
-    for i, text in enumerate(body):
-        m = _BM_DATA.match(text)
-        if m:
-            ticks, tx, chan, aid, ext, dlc, data = _bm_fields(m)
-            if data is not None:
-                _add_frame(seg, i, None, ticks, chan, aid, ext, tx, dlc, data, text,
-                           bm_line(style, ticks, tx, chan, aid, ext, dlc, data))
-                continue
-        m = _BM_ERR.match(text)
-        if m:
-            mask = m.group(7)
-            seg.events.append(dict(pos=i, n=None, t=_bm_ticks(m), chan=int(m.group(6)), rtype="ERR",
-                                   dir="Tx" if m.group(5).lower() == b"tx" else "Rx",
-                                   id=int(mask, 16) if mask[:2].lower() == b"0x" else int(mask),
-                                   data=_hex_bytes(m.group(9).split()) or b"", text=None, line_text=text))
-            continue
-        if _BM_DEC.match(text):
-            raise ArchiveError("busmaster_dec", f"body line {i}")
-        seg.residue.append((i, text))
-    return seg
+def _bm_record(seg: Segment, i: int, text: bytes) -> None:
+    m = _BM_DATA.match(text)
+    if m:
+        ticks, tx, chan, aid, ext, dlc, data = _bm_fields(m)
+        if data is not None:
+            _add_frame(seg, i, None, ticks, chan, aid, ext, tx, dlc, data, text,
+                       bm_line(seg.style, ticks, tx, chan, aid, ext, dlc, data))
+            return
+    m = _BM_ERR.match(text)
+    if m:
+        mask = m.group(7)
+        seg.events.append(dict(pos=i, n=None, t=_bm_ticks(m), chan=int(m.group(6)), rtype="ERR",
+                               dir="Tx" if m.group(5).lower() == b"tx" else "Rx",
+                               id=int(mask, 16) if mask[:2].lower() == b"0x" else int(mask),
+                               data=_hex_bytes(m.group(9).split()) or b"", text=None, line_text=text))
+        return
+    if _BM_DEC.match(text):
+        raise ArchiveError("busmaster_dec", f"body line {i}")
+    seg.residue.append((i, text))
 
 
 def _bm_build(seg: Segment, out: list) -> None:
@@ -321,15 +353,118 @@ def _bm_build(seg: Segment, out: list) -> None:
 # ------------------------------------------------------------------ entry points
 
 
+class Stream:
+    """One log file (a binary file object of the text, not gzip) read as a stream. On creation it reads the header
+    (and for BUSMASTER the first ``STYLE_SAMPLE`` body lines, for the style vote) and raises :class:`ArchiveError`
+    for a file it does not take. Then :meth:`next_batch` gives the body in batches; after it returns None,
+    ``tail``, ``tail_nuls``, ``n_lines``, ``text_sha256`` and ``text_size`` are set. Attributes: ``fmt``,
+    ``style``, ``header``, ``line`` (the next body line)."""
+
+    def __init__(self, fh, *, block: int = BLOCK):
+        self._src = LineSource(fh, block)
+        first = self._src.first
+        start = first.lstrip(b"\xef\xbb\xbf")[:64]
+        if start.startswith(b";$FILEVERSION"):
+            self.fmt, self._record = "trc21", _trc_record
+        elif start.startswith(b"***BUSMASTER"):
+            self.fmt, self._record = "busmaster", _bm_record
+        else:
+            raise ArchiveError("format", f"starts {first[:24]!r}")
+        self._it = self._src.lines()
+        self._ahead = deque()
+        self.line = 0
+        self.tail = self.tail_nuls = self.text_sha256 = self.text_size = None
+        hdr = self._trc_header() if self.fmt == "trc21" else self._bm_header()
+        eol = self._src.eol
+        self.header = b"".join(ln + eol for ln in hdr)
+
+    def _next(self):
+        if self._ahead:
+            return self._ahead.popleft()
+        return next(self._it, None)
+
+    def _take_header(self, is_body) -> list:
+        hdr, size = [], 0
+        while True:
+            ln = self._next()
+            if ln is None:
+                return hdr
+            if is_body(ln, len(hdr)):
+                self._ahead.appendleft(ln)
+                return hdr
+            hdr.append(ln)
+            size += len(ln)
+            if size > MAX_LINE:
+                raise ArchiveError("line_size", "a header of over 64 MiB")
+
+    def _trc_header(self) -> list:
+        first = []
+        while len(first) < 13:
+            ln = next(self._it, None)
+            if ln is None:
+                break
+            first.append(ln)
+        _trc_check(first, self._src.tail if len(first) < 13 else None)
+        self._ahead.extend(first)
+        self.style = {"eol": self._src.eol}
+        return self._take_header(lambda ln, _h: not ln.startswith(b";"))
+
+    def _bm_header(self) -> list:
+        def is_body(ln, h):
+            if _BM_DATA.match(ln) or _BM_ERR.match(ln):
+                return True
+            if _BM_DEC.match(ln):
+                raise ArchiveError("busmaster_dec", f"header line {h}")
+            return False
+        hdr = self._take_header(is_body)
+        sample = []
+        while len(sample) < STYLE_SAMPLE:
+            ln = self._next()
+            if ln is None:
+                break
+            sample.append(ln)
+        self._ahead.extend(sample)
+        self.style = dict(eol=self._src.eol, **bm_style(sample))
+        return hdr
+
+    def next_batch(self, max_lines: int) -> Segment | None:
+        """The next up to ``max_lines`` body lines as a :class:`Segment` (``line0`` its first line, ``n_lines``
+        its line count, no header or tail), or None at the end of the file."""
+        seg = Segment(self.fmt, self.style, b"", 0, line0=self.line)
+        rec, i, stop = self._record, self.line, self.line + max_lines
+        while i < stop:
+            ln = self._next()
+            if ln is None:
+                break
+            rec(seg, i, ln)
+            i += 1
+        if i == self.line:
+            self._finish()
+            return None
+        seg.n_lines, self.line = i - self.line, i
+        return seg
+
+    def _finish(self):
+        if self.tail is None:
+            self.tail, self.tail_nuls = self._src.tail, self._src.tail_nuls
+            self.text_sha256, self.text_size = self._src.sha256.hexdigest(), self._src.size
+
+    @property
+    def n_lines(self) -> int:
+        return self.line
+
+
 def split(raw: bytes) -> Segment:
-    """One log file's bytes (not gzip) to a :class:`Segment`. Raises :class:`ArchiveError` for a file it does not
-    take."""
-    start = raw.lstrip(b"\xef\xbb\xbf")[:64]
-    if start.startswith(b";$FILEVERSION"):
-        return _trc(raw)
-    if start.startswith(b"***BUSMASTER"):
-        return _bm(raw)
-    raise ArchiveError("format", f"starts {raw[:24]!r}")
+    """One log file's bytes (not gzip) to a :class:`Segment`, as one :class:`Stream` batch. Raises
+    :class:`ArchiveError` for a file it does not take."""
+    st = Stream(io.BytesIO(raw))
+    seg = st.next_batch(1 << 62)
+    if seg is None:
+        seg = Segment(st.fmt, st.style, b"", 0)
+    else:
+        st.next_batch(1)                    # None: the end, which sets the tail
+    seg.header, seg.tail, seg.tail_nuls = st.header, st.tail, st.tail_nuls
+    return seg
 
 
 def build(seg: Segment) -> bytes:

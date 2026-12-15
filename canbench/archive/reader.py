@@ -8,7 +8,9 @@ read, so ``canbench.parsers`` can name :class:`ArchiveParser` without it.
 (``absolute``, ``include_events``, ``include_errors``, ``ids`` / ``clock_ids``, ``mark_inferred_errors``):
 it rebuilds the log text into a temp file and runs the original format's own parser on it, so the records and
 their float times are identical by construction. The temp file is deleted as soon as the parse ends, also when
-the caller stops early or an exception occurs.
+the caller stops early or an exception occurs. The rebuild is written to it piece by piece (step 7), so memory does
+not grow with the archive, but the file holds the whole text: put it on disk (``tmp_dir``, or ``TMPDIR``) for a
+large archive, as a tmpfs ``/tmp`` holds it in memory.
 
 **It is slower than parsing the text** (the rebuild plus the text parse: 10-12 s against 3-5 s for the text, measured 2026-12-12 on three
 50 MB corpus logs). It is there so that
@@ -60,21 +62,25 @@ class ArchiveParser(BaseParser):
 
     def start(self, path) -> CaptureStart | None:
         """The instant of the segment's first record (the line ``parse_file()`` makes t=0 when no ``ids`` are
-        given), basis ``utc``: ``replay`` places a segment's first record at its start."""
+        given), basis ``utc``: ``replay`` places a segment's first record at its start. Reads up to the first
+        timed line only."""
         from . import parquet as A
         out_dir, name = segment_of(path)
-        _meta, rows, events = A.load(out_dir, name)
-        cands = [(r["line"], r["ts_us"]) for r in rows[:1]]
-        cands += [(e["pos"], e["ts_us"]) for e in events if e["ts_us"] is not None][:1]
-        if not cands:
+        walk = A.walk(out_dir, name)
+        try:
+            ts = next((row["ts_us"] for _p, _k, row in walk if row["ts_us"] is not None), None)
+        finally:
+            walk.close()
+        if ts is None:
             return None
-        ts = min(cands)[1]
         wall = datetime(1970, 1, 1) + timedelta(microseconds=ts)
         return CaptureStart(ts / 1e6, "utc", wall, None, "archive first record")
 
     def parse_file(self, path, *, absolute: bool = False, include_errors: bool = False,
                    include_events: bool = False, mark_inferred_errors: bool = False, ids=None, clock_ids=None,
-                   utc: bool = False) -> Iterator[CANFrame | CANEvent]:
+                   utc: bool = False, tmp_dir=None) -> Iterator[CANFrame | CANEvent]:
+        """``tmp_dir`` holds the rebuilt text while the parse runs (default ``tempfile.gettempdir()``); for a large
+        file it must be on disk, as a tmpfs folder holds it in memory."""
         if utc and absolute:
             raise ValueError("utc and absolute are two meanings of time: ask for one")
         from . import parquet as A
@@ -82,12 +88,15 @@ class ArchiveParser(BaseParser):
         from ..parsers.busmaster import BusmasterParser
         from ..parsers.peak_trc import PeakTrcParser
         out_dir, name = segment_of(path)
-        text = A.rebuild(out_dir, name)
         meta = A.read_meta(out_dir, name)
-        tmpdir = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+        tmpdir = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=tmp_dir))
         try:
             tmp = tmpdir / (name + (".trc" if meta["format"] == "trc21" else ".log"))
-            tmp.write_bytes(text)
+            n_split = 0
+            with open(tmp, "wb") as fh:
+                for chunk in A.iter_rebuild(out_dir, name):
+                    fh.write(chunk)
+                    n_split += len(chunk.splitlines())
             parser = detect_format(tmp)
             if ids is not None or clock_ids is not None:
                 kw = dict(ids=ids, clock_ids=clock_ids)
@@ -104,12 +113,12 @@ class ArchiveParser(BaseParser):
             if mark_inferred_errors and isinstance(parser, BusmasterParser):
                 from ..parsers.inferred_errors import inferred_error_marker
                 marked = inferred_error_marker(tmp)
-            ts_of = _line_times(out_dir, name, text, meta) if utc else None
+            ts_of = _line_times(out_dir, name, n_split, meta) if utc else None
             for rec in records:
                 if marked is not None and isinstance(rec, CANFrame) and not rec.is_error and marked(rec):
                     rec.inferred_error = True
                 if ts_of is not None:
-                    ts = ts_of.get(parser.line_no)
+                    ts = ts_of(parser.line_no)
                     if ts is None:
                         raise ValueError(f"archive {name}: no ts_us for the record on line {parser.line_no}")
                     rec.timestamp = ts / 1e6
@@ -118,20 +127,25 @@ class ArchiveParser(BaseParser):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _line_times(out_dir, name, text: bytes, meta: dict) -> dict:
-    """Raw line number in the rebuilt text -> ``ts_us``, for every frame and timed event line. Refuses a text whose
-    lines a text-mode reader would count differently (a lone CR inside a line), so a record is never given the
-    time of another line."""
+def _line_times(out_dir, name, n_split: int, meta: dict):
+    """A function: raw line number in the rebuilt text -> ``ts_us`` (None for a line without one), asked in rising
+    line order, as a parse yields its records. It walks the archive alongside the parse, so it holds one piece.
+    Refuses a text whose lines a text-mode reader would count differently (``n_split``, the rebuilt text's
+    ``splitlines()`` count; a lone CR inside a line), so a record is never given the time of another line."""
     from . import parquet as A
     header_n = len(A._s2b(meta["header"]).splitlines())
     tail = A._s2b(meta["tail"]) + b"\0" * meta["tail_nuls"]
-    if len(text.splitlines()) != header_n + meta["n_lines"] + (1 if tail else 0):
+    if n_split != header_n + meta["n_lines"] + (1 if tail else 0):
         raise ValueError(f"archive {name}: its line ends do not count as its lines (a lone CR inside a line), so "
                          f"utc=True cannot map records to lines")
-    _meta, rows, events = A.load(out_dir, name)
-    out = {header_n + r["line"]: r["ts_us"] for r in rows}
-    out.update({header_n + e["pos"]: e["ts_us"] for e in events if e["ts_us"] is not None})
-    return out
+    timed = ((header_n + p, row["ts_us"]) for p, _k, row in A.walk(out_dir, name, meta) if row["ts_us"] is not None)
+    cur = [next(timed, None)]
+
+    def ts_of(line_no):
+        while cur[0] is not None and cur[0][0] < line_no:
+            cur[0] = next(timed, None)
+        return cur[0][1] if cur[0] is not None and cur[0][0] == line_no else None
+    return ts_of
 
 
 def load_ids(path, ids, chan=None, t0_us=None, t1_us=None):

@@ -40,7 +40,9 @@ for the text, measured 2026-12-12 on three 50 MB corpus logs);
 `mark_inferred_errors` on a BUSMASTER archive reads that rebuilt text once more. It exists so that every tool reads
 the archive unchanged; for speed use `canbench.archive.reader.load_ids()` (chosen ids, a channel, a time window,
 read with Parquet filters) or DuckDB on the `*.frames.parquet` files. The parsers set `line_no`, the raw line of the
-record just yielded, which the archive uses for `utc`.
+record just yielded, which the archive uses for `utc`. The temp file holds the whole rebuilt text: it goes to
+`tempfile.gettempdir()` (`TMPDIR`), or to `ArchiveParser().parse_file(path, tmp_dir=...)`; for a large archive it
+must be on disk, as a tmpfs `/tmp` (Debian's default) holds it in memory (2026-12-14, plan step 7).
 
 **`utc=True` (2026-12-12):** each record's time as UTC epoch seconds. On an archive, its line's `ts_us`. On text,
 only a TRC whose `$STARTTIME` is UTC (canbench and the Android loggers): the start instant minus the day seconds that
