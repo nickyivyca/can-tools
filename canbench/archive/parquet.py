@@ -32,9 +32,10 @@ first record, frame or ``ERR``, which the caller takes from session classificati
 ``canre.utils.timebase.TimebaseIndex``) plus the record's offset from that record. BUSMASTER hours do not wrap at
 midnight, so no day wrap is needed.
 
-Temp files: :func:`verify` and ``parse_file()`` on an archive write temp files in ``tmp_dir`` (default
-``tempfile.gettempdir()``). ``parse_file()`` on an archive writes the whole rebuilt text there, so for a large file
-``tmp_dir`` must be on disk: a tmpfs ``/tmp`` holds it in memory.
+Temp files: :func:`verify` writes small temp files in ``tmp_dir`` (default ``tempfile.gettempdir()``) to parse a
+partial last line alone. ``parse_file()`` on an archive writes none since step 8 (the direct reader); with
+``via_text=True`` it writes the whole rebuilt text there, so for a large file ``tmp_dir`` must then be on disk: a
+tmpfs ``/tmp`` holds it in memory.
 """
 from __future__ import annotations
 
@@ -191,6 +192,16 @@ def _from_us(tb: dict, ts: int) -> int:
     q, r = divmod(ts - tb["first_us"], tb["unit_us"])
     if r:
         raise ValueError(f"ts_us {ts} is not on the BUSMASTER tick grid of this segment")
+    return q + tb["t_first"]
+
+
+def _from_us_array(tb: dict, ts):
+    """:func:`_from_us` of a numpy int64 array."""
+    if tb["kind"] == "trc_start":
+        return ts - tb["base_us"]
+    q, r = divmod(ts - tb["first_us"], tb["unit_us"])
+    if r.any():
+        raise ValueError("a ts_us that is not on the BUSMASTER tick grid of this segment")
     return q + tb["t_first"]
 
 
@@ -602,12 +613,12 @@ def _check_b(src, out_dir, name, meta: dict, tmp_dir) -> tuple[str, int, int]:
     return "PASS", nf, ne
 
 
-def _parity(src, out_dir, name, tmp_dir) -> str:
+def _parity(src, out_dir, name) -> str:
     from ..parsers import parse_file
     from .reader import ArchiveParser
     fp = paths(out_dir, name)[0]
     for opts in PARITY_OPTIONS:
-        b = ArchiveParser().parse_file(fp, tmp_dir=tmp_dir, **opts)
+        b = ArchiveParser().parse_file(fp, **opts)
         try:
             n = 0
             for x in parse_file(src, **opts):
@@ -628,9 +639,9 @@ def verify(src, out_dir, name, *, parity: bool = False, tmp_dir=None) -> dict:
     the same fields and the same time from the first record to the microsecond (two streams). A truncated file's
     tail is kept verbatim, not as a record: the text may give at most one record more, at the end, and only the one
     its tail line gives when parsed alone. With ``parity``: ``parse_file()`` on the archive equals ``parse_file()``
-    on the text, record for record and float for float, for each of ``PARITY_OPTIONS`` (this writes the rebuilt
-    text to a temp file in ``tmp_dir``). Returns ``{"check_a": bool, "check_b": "PASS" or "FAIL: ...",
-    "frames": n, "events": n}``, plus ``"parity"`` if asked."""
+    on the text, record for record and float for float, for each of ``PARITY_OPTIONS``: the text parser against the
+    direct reader (:mod:`canbench.archive.direct`), two separate code paths. Returns ``{"check_a": bool,
+    "check_b": "PASS" or "FAIL: ...", "frames": n, "events": n}``, plus ``"parity"`` if asked."""
     meta = read_meta(out_dir, name)
     h = hashlib.sha256()
     for chunk in iter_rebuild(out_dir, name):
@@ -638,5 +649,5 @@ def verify(src, out_dir, name, *, parity: bool = False, tmp_dir=None) -> dict:
     out = {"check_a": h.hexdigest() == text_sha256(src)}
     out["check_b"], out["frames"], out["events"] = _check_b(src, out_dir, name, meta, tmp_dir)
     if parity:
-        out["parity"] = _parity(src, out_dir, name, tmp_dir)
+        out["parity"] = _parity(src, out_dir, name)
     return out

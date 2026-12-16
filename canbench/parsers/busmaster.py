@@ -12,6 +12,7 @@ BUSMASTER log format (v3.x):
 """
 from __future__ import annotations
 
+import io
 import re
 from datetime import datetime
 from pathlib import Path
@@ -137,21 +138,30 @@ _CHANNEL_LINE_RE = re.compile(r"^\*\*\*CHANNEL\s+(\d+)\s+-\s+(.*?)\s+-\s+.*\*\*\
                               re.IGNORECASE)
 
 
-def channel_adapters(path: Path | str) -> dict[int, str]:
+def channel_adapters(path: Path | str | None = None, *, text: str | None = None) -> dict[int, str]:
     """Adapter name per channel from the header, e.g. ``{1: "Innomaker"}`` for
     ``***CHANNEL 1 - Innomaker - 500000 bps***`` (the Android logger's form).
-    Reads only up to the first data line; empty if the header names none."""
-    out: dict[int, str] = {}
+    Reads only up to the first data line; empty if the header names none.
+    *text*, in place of *path*: the header as text (an archive's stored header)."""
+    if (path is None) == (text is None):
+        raise ValueError("give path or text")
+    if text is not None:
+        return _channel_adapters(io.StringIO(text, newline=None))
     with open_log_text(path) as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("***"):
-                break
-            m = _CHANNEL_LINE_RE.match(line)
-            if m:
-                out[int(m.group(1))] = m.group(2).strip()
+        return _channel_adapters(fh)
+
+
+def _channel_adapters(fh) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for raw_line in fh:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("***"):
+            break
+        m = _CHANNEL_LINE_RE.match(line)
+        if m:
+            out[int(m.group(1))] = m.group(2).strip()
     return out
 
 

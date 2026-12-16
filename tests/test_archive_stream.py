@@ -327,7 +327,7 @@ def test_the_archive_reader_imports_first():
 def test_temp_files_go_to_tmp_dir_and_are_removed():
     raw, src, out, summ = conv("bm_android")
     td = tmp()
-    g = RD.ArchiveParser().parse_file(A.paths(out, "seg")[0], tmp_dir=td)
+    g = RD.ArchiveParser().parse_file(A.paths(out, "seg")[0], tmp_dir=td, via_text=True)
     next(g)
     assert [p.name[:len(RD.TEMP_PREFIX)] for p in td.iterdir()] == [RD.TEMP_PREFIX]
     g.close()
@@ -406,8 +406,6 @@ MUTANTS = [
     ("archive/parquet.py", "        src_sha = _file_sha256(src) if gz else text_sha", "        src_sha = text_sha"),
     ("archive/parquet.py", "    if specs is None:", "    if False:"),
     ("archive/parquet.py", "            if next(b, None) is not None:", "            if False:"),
-    ("archive/parquet.py", "        b = ArchiveParser().parse_file(fp, tmp_dir=tmp_dir, **opts)",
-     "        b = ArchiveParser().parse_file(fp, **opts)"),
     ("archive/parquet.py", "        if n_extra > 1 or [_no_time(x) for x in extra] != [_no_time(x) for x in alone]:", "        if n_extra > 1:"),
     ("archive/parquet.py", "    if n_extra:", "    if False:"),
     ("parsers/autodetect.py", "from ..archive import reader as _archive_reader",

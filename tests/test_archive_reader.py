@@ -79,16 +79,20 @@ def test_parse_file_on_an_archive_is_the_original_parse_for_every_option():
         src, (fp, ep) = pair(key)
         for opts in OPTIONS:
             want = list(parse_file(src, **opts))
-            got = list(parse_file(fp, **opts))
-            assert got == want, f"{key} {opts}:\n want {want}\n got  {got}"
-            assert [r.timestamp for r in got] == [r.timestamp for r in want], (key, opts)
+            for via_text in (False, True):                  # the direct reader and the rebuild path
+                got = list(RD.ArchiveParser().parse_file(fp, via_text=via_text, **opts))
+                assert got == want, f"{key} {opts} via_text={via_text}:\n want {want}\n got  {got}"
+                assert [r.timestamp for r in got] == [r.timestamp for r in want], (key, opts, via_text)
+            assert list(parse_file(fp, **opts)) == want, (key, opts)
         assert list(parse_file(ep)) == list(parse_file(src)), f"{key}: the events file names the segment too"
 
 
 def test_inferred_errors_are_marked_on_an_archive():
     src, (fp, _ep) = pair("bm_inferred")
-    marks = [r.inferred_error for r in parse_file(fp, mark_inferred_errors=True)]
-    assert marks == [True, False, False, True], marks
+    for via_text in (False, True):
+        marks = [r.inferred_error for r in RD.ArchiveParser().parse_file(fp, mark_inferred_errors=True,
+                                                                         via_text=via_text)]
+        assert marks == [True, False, False, True], (via_text, marks)
 
 
 def test_detect_format_and_a_misnamed_parquet_file():
@@ -111,9 +115,11 @@ def test_utc_on_an_archive_is_each_lines_ts_us():
         src, (fp, _ep) = pair(key)
         out, name = RD.segment_of(fp)
         rows = [r for k, r in A.records(out, name)]
-        got = list(parse_file(fp, utc=True, include_events=True))
-        assert [round(r.timestamp * 1e6) for r in got] == [r["ts_us"] for r in rows], key
-        assert [type(r) for r in got] == [type(r) for r in parse_file(src, include_events=True)], key
+        for via_text in (False, True):
+            got = list(RD.ArchiveParser().parse_file(fp, utc=True, include_events=True, via_text=via_text))
+            assert [round(r.timestamp * 1e6) for r in got] == [r["ts_us"] for r in rows], (key, via_text)
+            assert [r.timestamp for r in got] == [r["ts_us"] / 1e6 for r in rows], (key, via_text)
+            assert [type(r) for r in got] == [type(r) for r in parse_file(src, include_events=True)], key
 
 
 def test_utc_on_text_needs_a_utc_start():
@@ -134,9 +140,12 @@ def test_utc_on_text_needs_a_utc_start():
             assert "utc=True needs a start" in str(e), e
         else:
             raise AssertionError(f"{key}: utc on a text without a UTC start")
-    for p in (src, fp):
+    for p in (src, fp, "via_text"):
         try:
-            list(parse_file(p, utc=True, absolute=True))
+            if p == "via_text":
+                list(RD.ArchiveParser().parse_file(fp, utc=True, absolute=True, via_text=True))
+            else:
+                list(parse_file(p, utc=True, absolute=True))
         except ValueError as e:
             assert "ask for one" in str(e)
         else:
@@ -144,6 +153,8 @@ def test_utc_on_text_needs_a_utc_start():
 
 
 def test_utc_refuses_lines_a_reader_would_count_otherwise():
+    # The rebuild path maps records to text lines, so it refuses a lone CR; the direct reader takes each record's
+    # time from its own row.
     raw = F.bm(F.BM_ANDROID[:2] + [b"a comment line\rwith a lone CR"] + F.BM_ANDROID[4:])
     src = tmp() / "cr.log"
     src.write_bytes(raw)
@@ -152,11 +163,13 @@ def test_utc_refuses_lines_a_reader_would_count_otherwise():
     fp = A.paths(out, "seg")[0]
     assert list(parse_file(fp)) == list(parse_file(src)), "the plain parse still works"
     try:
-        list(parse_file(fp, utc=True))
+        list(RD.ArchiveParser().parse_file(fp, utc=True, via_text=True))
     except ValueError as e:
         assert "lone CR" in str(e), e
     else:
         raise AssertionError("utc mapped lines across a lone CR")
+    got = [r.timestamp for r in parse_file(fp, utc=True)]
+    assert got == [r["ts_us"] / 1e6 for k, r in A.records(out, "seg") if k == "frame"], got
 
 
 # ------------------------------------------------------------------ start, replay, read_messages, load_ids
@@ -197,14 +210,21 @@ def test_load_ids_filters_ids_channel_and_time():
 def test_the_temp_file_is_removed_on_end_early_stop_and_error():
     _src, (fp, _ep) = pair("bm_android")
     before = temp_dirs()
-    list(parse_file(fp))
-    assert temp_dirs() == before, "left after a full parse"
     g = parse_file(fp)
+    next(g)
+    assert temp_dirs() == before, "the direct reader writes no temp file"
+    g.close()
+
+    def via(fp):
+        return RD.ArchiveParser().parse_file(fp, via_text=True)
+    list(via(fp))
+    assert temp_dirs() == before, "left after a full parse"
+    g = via(fp)
     next(g)
     assert len(temp_dirs() - before) == 1, "the temp file exists while the parse runs"
     g.close()
     assert temp_dirs() == before, "left after an early stop"
-    g = parse_file(fp)
+    g = via(fp)
     next(g)
     try:
         g.throw(RuntimeError("the caller failed"))
@@ -235,7 +255,7 @@ MUTANTS = [
     ("archive/reader.py", "        filters.append((\"ts_us\", \"<\", int(t1_us)))", "        filters.append((\"ts_us\", \"<=\", int(t1_us)))"),
     ("archive/reader.py", 'for _p, _k, row in walk if row["ts_us"] is not None), None)', 'for _p, _k, row in walk if _k == "frame"), None)'),
     ("archive/reader.py", "        raise ValueError(\"utc and absolute are two meanings of time: ask for one\")", "        pass"),
-    ("parsers/autodetect.py", "    if is_archive(path):", "    if False:"),
+    ("parsers/autodetect.py", "    if _archive_reader.is_archive(path):", "    if False:"),
     ("parsers/autodetect.py", "            rec.timestamp += shift", "            pass"),
     ("parsers/autodetect.py", "        shift = utc_shift(path) if isinstance(parser, PeakTrcParser) else None",
      "        shift = utc_shift(path) if isinstance(parser, PeakTrcParser) else 0.0"),

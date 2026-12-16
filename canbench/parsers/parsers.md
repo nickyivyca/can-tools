@@ -33,18 +33,26 @@ cut, so a cut upload is never parsed as a short log. Tests: `tests/test_parsers_
 **Archive pairs (`canbench.archive`, 2026-12-12, reverse-it `tools/plans/canbench-archive.md` step 5):** a Parquet
 file (known by its `PAR1` magic bytes) is read by `canbench.archive.reader.ArchiveParser`; either file of a pair
 (`<name>.frames.parquet`, `<name>.events.parquet`) names the segment. `parse_file()` on it yields exactly what
-`parse_file()` on the original log yields, for every option, `absolute` included: it rebuilds the text into a temp
-file and runs the original format's parser on it (the temp file is removed when the parse ends, also on an early stop
-or an exception). **This is slower than parsing the text** (the rebuild plus the text parse: 10-12 s against 3-5 s
-for the text, measured 2026-12-12 on three 50 MB corpus logs);
-`mark_inferred_errors` on a BUSMASTER archive reads that rebuilt text once more. It exists so that every tool reads
-the archive unchanged; for speed use `canbench.archive.reader.load_ids()` (chosen ids, a channel, a time window,
-read with Parquet filters) or DuckDB on the `*.frames.parquet` files. The parsers set `line_no`, the raw line of the
-record just yielded, which the archive uses for `utc`. The temp file holds the whole rebuilt text: it goes to
-`tempfile.gettempdir()` (`TMPDIR`), or to `ArchiveParser().parse_file(path, tmp_dir=...)`; for a large archive it
-must be on disk, as a tmpfs `/tmp` (Debian's default) holds it in memory (2026-12-14, plan step 7).
+`parse_file()` on the original log yields, for every option, `absolute` included, float for float.
 
-**`utc=True` (2026-12-12):** each record's time as UTC epoch seconds. On an archive, its line's `ts_us`. On text,
+**Since 2026-12-15 (plan step 8) it reads the columns directly** (`canbench.archive.direct`, needs numpy beside
+pyarrow): data-frame rows become `CANFrame`s with the text parser's own time expressions on the stored integer time,
+and every other line (header, events, `RR`, a frame line kept verbatim, the partial last line) goes through a copy of
+the text parser's line logic, so the time origin, the BUSMASTER midnight rollover, `absolute`, `ids` / `clock_ids`
+(Parquet filters that skip row groups), `include_errors`, `include_events`, `mark_inferred_errors` (its header from
+the archive metadata) and `utc` (each row's `ts_us`) behave as on the text. This rests on check B, which every kept
+archive passed. No temp file. About 1.07 M frames/s on a 52 MB TRC log against 0.18 M for the text parse (2026-12-15,
+one Linux desktop).
+
+**The rebuild path** (`ArchiveParser().parse_file(path, via_text=True)`, kept for the tests to compare): it
+rebuilds the text into a temp file and runs the original format's parser on it (removed when the parse ends, also on
+an early stop or an exception), about half the text parse's speed. The parsers set `line_no`, the raw line of the
+record just yielded, which this path uses for `utc` (it refuses a lone CR inside a line, which shifts the count).
+The temp file goes to `tempfile.gettempdir()` (`TMPDIR`) or `tmp_dir=...`; for a large archive it must be on disk,
+as a tmpfs `/tmp` (Debian's default) holds it in memory. For a few ids, `canbench.archive.reader.load_ids()` returns
+a pyarrow table, faster still.
+
+**`utc=True` (2026-12-12):** each record's time as UTC epoch seconds. On an archive, its row's `ts_us`. On text,
 only a TRC whose `$STARTTIME` is UTC (canbench and the Android loggers): the start instant minus the day seconds that
 absolute mode adds, plus the absolute time (`peak_trc.utc_shift`). Any other text raises `ValueError` saying why: a
 BUSMASTER start needs session classification (reverse-it `canre.utils.timebase.TimebaseIndex`), a local TRC start a

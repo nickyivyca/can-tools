@@ -251,8 +251,11 @@ canbench/
                  lines, each sorted in itself, so memory does not grow with the file; verify, iter_rebuild and
                  walk work piece by piece; temp files go to tmp_dir, which must be on disk for a large file
                  reader.py: ArchiveParser, so parse_file(), detect_format(), capture_start, read_messages and
-                 replay take an archive pair (records identical to the original's, slower than the text);
-                 load_ids() the fast path; parse_file(utc=True) for UTC epoch times
+                 replay take an archive pair (records identical to the original's); parse_file(utc=True) for
+                 UTC epoch times; load_ids() returns chosen ids as a pyarrow table
+                 direct.py (needs numpy): since 2026-12-15 (plan step 8) parse_file() on an archive builds the
+                 records from the columns, about 6x the text parse, no temp file; via_text=True keeps the
+                 rebuild path
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
   profiles.py    vehicle-profile .ini loader              (Phase 2)

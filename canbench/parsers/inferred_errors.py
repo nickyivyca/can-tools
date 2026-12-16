@@ -91,17 +91,24 @@ def kvaser_status_form(data: bytes) -> str | None:
 
 def capture_gate(path: Path | str) -> bool:
     """Rule 1 without the ERR-line half: the header names an Innomaker."""
-    return any("innomaker" in name.lower() for name in channel_adapters(path).values())
+    return _innomaker_named(channel_adapters(path))
+
+
+def _innomaker_named(adapters: dict[int, str]) -> bool:
+    return any("innomaker" in name.lower() for name in adapters.values())
 
 
 def kvaser_channels(path: Path | str) -> frozenset[int]:
     """Channels whose header line names a Kvaser adapter."""
-    return frozenset(ch for ch, name in channel_adapters(path).items()
-                     if "kvaser" in name.lower())
+    return _kvaser_named(channel_adapters(path))
 
 
-def _kvaser_marker(path: Path | str):
-    channels = kvaser_channels(path)
+def _kvaser_named(adapters: dict[int, str]) -> frozenset[int]:
+    return frozenset(ch for ch, name in adapters.items() if "kvaser" in name.lower())
+
+
+def _kvaser_marker(adapters: dict[int, str]):
+    channels = _kvaser_named(adapters)
     if not channels:
         return None
 
@@ -120,7 +127,17 @@ def inferred_error_marker(path: Path | str):
     Only BUSMASTER captures can pass a gate: no other format here names the
     adapter.
     """
-    rules = [m for m in (_innomaker_marker(path), _kvaser_marker(path)) if m]
+    return marker_for(channel_adapters(path),
+                      lambda: BusmasterParser().parse_file(path, include_errors=True))
+
+
+def marker_for(adapters: dict[int, str], records):
+    """:func:`inferred_error_marker` from the header's adapters
+    (:func:`canbench.parsers.busmaster.channel_adapters`) and *records*, a
+    function giving the capture's records with ``include_errors=True``; the
+    rule reads only its error frames and the frames of INFERRED_ERROR_IDS, so
+    a source may give just those (the archive reader does)."""
+    rules = [m for m in (_innomaker_marker(adapters, records), _kvaser_marker(adapters)) if m]
     if not rules:
         return None
     if len(rules) == 1:
@@ -128,12 +145,12 @@ def inferred_error_marker(path: Path | str):
     return lambda frame: any(m(frame) for m in rules)
 
 
-def _innomaker_marker(path: Path | str):
+def _innomaker_marker(adapters: dict[int, str], records):
     """The Innomaker rule.  Reads the whole file once."""
-    if not capture_gate(path):
+    if not _innomaker_named(adapters):
         return None
     failing: set[tuple[int, int]] = set()
-    for rec in BusmasterParser().parse_file(path, include_errors=True):
+    for rec in records():
         if rec.is_error:
             return None                      # written after the fix
         if (not rec.is_extended and rec.arbitration_id in INFERRED_ERROR_IDS

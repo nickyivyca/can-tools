@@ -5,19 +5,15 @@ Plan: reverse-it ``tools/plans/canbench-archive.md``, step 5. This module import
 read, so ``canbench.parsers`` can name :class:`ArchiveParser` without it.
 
 ``parse_file()`` on an archive yields what ``parse_file()`` on the original log yields, for every option
-(``absolute``, ``include_events``, ``include_errors``, ``ids`` / ``clock_ids``, ``mark_inferred_errors``):
-it rebuilds the log text into a temp file and runs the original format's own parser on it, so the records and
-their float times are identical by construction. The temp file is deleted as soon as the parse ends, also when
-the caller stops early or an exception occurs. The rebuild is written to it piece by piece (step 7), so memory does
-not grow with the archive, but the file holds the whole text: put it on disk (``tmp_dir``, or ``TMPDIR``) for a
-large archive, as a tmpfs ``/tmp`` holds it in memory.
+(``absolute``, ``include_events``, ``include_errors``, ``ids`` / ``clock_ids``, ``mark_inferred_errors``), float for
+float. Since step 8 (2026-12-15) it reads the Parquet columns directly (:mod:`canbench.archive.direct`): no temp
+file, about 6x the text parse. ``via_text=True`` keeps the rebuild path: it writes the rebuilt text to a temp file,
+piece by piece, and runs the original format's parser on it (about half the text parse's speed; the temp file is
+deleted as soon as the parse ends, also when the caller stops early or an exception occurs, and for a large archive
+it must be on disk, ``tmp_dir`` or ``TMPDIR``, as a tmpfs ``/tmp`` holds it in memory). For a few ids,
+:func:`load_ids` returns a pyarrow table (Parquet filters: 40-60 ms for two ids of a 50 MB log).
 
-**It is slower than parsing the text** (the rebuild plus the text parse: 10-12 s against 3-5 s for the text, measured 2026-12-12 on three
-50 MB corpus logs). It is there so that
-every existing tool reads the archive unchanged. For speed use :func:`load_ids` (chosen ids, and a time window,
-read with Parquet filters: 40-60 ms for two ids of such a file) or DuckDB on the ``*.frames.parquet`` files.
-
-``utc=True`` (on an archive): each record's time is its line's ``ts_us`` as UTC epoch seconds.
+``utc=True`` (on an archive): each record's time is its row's ``ts_us`` as UTC epoch seconds.
 """
 from __future__ import annotations
 
@@ -78,11 +74,28 @@ class ArchiveParser(BaseParser):
 
     def parse_file(self, path, *, absolute: bool = False, include_errors: bool = False,
                    include_events: bool = False, mark_inferred_errors: bool = False, ids=None, clock_ids=None,
-                   utc: bool = False, tmp_dir=None) -> Iterator[CANFrame | CANEvent]:
-        """``tmp_dir`` holds the rebuilt text while the parse runs (default ``tempfile.gettempdir()``); for a large
-        file it must be on disk, as a tmpfs folder holds it in memory."""
+                   utc: bool = False, tmp_dir=None, via_text: bool = False) -> Iterator[CANFrame | CANEvent]:
+        """By default the direct reader (:mod:`canbench.archive.direct`): the records from the columns, no temp
+        file. ``via_text``: the rebuild path, the text parser on the rebuilt text (the tests compare the two);
+        ``tmp_dir`` then holds the rebuilt text while the parse runs (default ``tempfile.gettempdir()``), and for a
+        large file it must be on disk, as a tmpfs folder holds it in memory."""
         if utc and absolute:
             raise ValueError("utc and absolute are two meanings of time: ask for one")
+        from . import parquet as A
+        if not via_text:
+            from . import direct as D
+            out_dir, name = segment_of(path)
+            meta = A.read_meta(out_dir, name)
+            yield from _direct(D, path, out_dir, name, meta, absolute=absolute, include_errors=include_errors,
+                               include_events=include_events, mark_inferred_errors=mark_inferred_errors,
+                               ids=ids, clock_ids=clock_ids, utc=utc)
+            return
+        yield from self._via_text(path, absolute=absolute, include_errors=include_errors,
+                                  include_events=include_events, mark_inferred_errors=mark_inferred_errors, ids=ids,
+                                  clock_ids=clock_ids, utc=utc, tmp_dir=tmp_dir)
+
+    def _via_text(self, path, *, absolute, include_errors, include_events, mark_inferred_errors, ids, clock_ids,
+                  utc, tmp_dir):
         from . import parquet as A
         from ..parsers import detect_format
         from ..parsers.busmaster import BusmasterParser
@@ -125,6 +138,33 @@ class ArchiveParser(BaseParser):
                 yield rec
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _direct(D, path, out_dir, name, meta, *, mark_inferred_errors, **opts):
+    """The direct reader's records, with ``mark_inferred_errors`` applied as the rebuild path applies it."""
+    marked = None
+    if mark_inferred_errors and meta["format"] == "busmaster":
+        from ..parsers.busmaster import channel_adapters
+        from ..parsers.inferred_errors import INFERRED_ERROR_IDS, marker_for
+        from . import parquet as A
+
+        def first_pass():
+            # The rule reads the error frames and the frames of its ids. Any ERR line ends its pass, so the first
+            # error frame stands for all of them; then the frames of its ids.
+            if D.has_err(out_dir, name):
+                yield CANFrame(0.0, 0, b"", 0, False, 0, is_error=True)
+                return
+            yield from D.records(path, include_errors=True, ids=INFERRED_ERROR_IDS)
+        marked = marker_for(channel_adapters(text=A._s2b(meta["header"]).decode("utf-8", errors="replace")),
+                            first_pass)
+    recs = D.records(path, **opts)
+    if marked is None:
+        yield from recs
+        return
+    for rec in recs:
+        if isinstance(rec, CANFrame) and not rec.is_error and marked(rec):
+            rec.inferred_error = True
+        yield rec
 
 
 def _line_times(out_dir, name, n_split: int, meta: dict):
