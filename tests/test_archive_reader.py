@@ -253,7 +253,7 @@ MUTANTS = [
     ("archive/reader.py", "        filters.append((\"chan\", \"=\", int(chan)))", "        pass"),
     ("archive/reader.py", "        filters.append((\"ts_us\", \">=\", int(t0_us)))", "        pass"),
     ("archive/reader.py", "        filters.append((\"ts_us\", \"<\", int(t1_us)))", "        filters.append((\"ts_us\", \"<=\", int(t1_us)))"),
-    ("archive/reader.py", 'for _p, _k, row in walk if row["ts_us"] is not None), None)', 'for _p, _k, row in walk if _k == "frame"), None)'),
+    ("archive/parquet.py", 'for _p, _k, row in w if row["ts_us"] is not None), None)', 'for _p, _k, row in w if _k == "frame"), None)'),
     ("archive/reader.py", "        raise ValueError(\"utc and absolute are two meanings of time: ask for one\")", "        pass"),
     ("parsers/autodetect.py", "    if _archive_reader.is_archive(path):", "    if False:"),
     ("parsers/autodetect.py", "            rec.timestamp += shift", "            pass"),

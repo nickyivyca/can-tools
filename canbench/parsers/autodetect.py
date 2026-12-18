@@ -61,6 +61,9 @@ def detect_format(path: Path | str) -> BaseParser:
     ValueError
         If the format could not be identified from the sample lines.
     """
+    from ..archive import remote as _remote            # light: imports pyarrow only when an archive is read
+    if _remote.is_remote(path):                         # canarchive://<vehicle>/<log>: the remote archive, by name
+        return _remote.RemoteArchiveParser()
     path = Path(path)
     if _archive_reader.is_archive(path):                 # a Parquet file: the archive (canbench.archive), by its magic bytes
         return _archive_reader.ArchiveParser()

@@ -236,10 +236,67 @@ class _BmClock:
 # ------------------------------------------------------------------ reading
 
 
-def _events(ep):
-    pf = pq.ParquetFile(ep)
-    for b in pf.iter_batches(batch_size=SLICE_ROWS, columns=["pos", "ts_us", "line_text"]):
-        yield from b.to_pylist()
+_EVENT_COLS = ["pos", "ts_us", "line_text"]
+
+
+class LocalSource:
+    """An archive pair on disk, as :func:`records` reads it. :class:`canbench.archive.remote.RemoteSource` gives the
+    same things from a server, so one copy of the decode code serves both."""
+
+    def __init__(self, path):
+        from .reader import segment_of
+        self.out_dir, self.name = segment_of(path)
+        self.meta = A.read_meta(self.out_dir, self.name)
+        fp, self.ep = A.paths(self.out_dir, self.name)
+        self.pf = pq.ParquetFile(fp)
+        self._pieces = list(A._pieces(self.meta, self.pf))
+
+    def pieces(self) -> list:
+        """The piece specs (``line0``, ``n_lines``, ``rows``, ``order``), in file order."""
+        return [sp for sp, _g in self._pieces]
+
+    def events(self):
+        """Every event row (``pos``, ``ts_us``, ``line_text``) in file order."""
+        pf = pq.ParquetFile(self.ep)
+        for b in pf.iter_batches(batch_size=SLICE_ROWS, columns=_EVENT_COLS):
+            yield from b.to_pylist()
+
+    def events_window(self, k: int) -> pa.Table:
+        """The event rows that :func:`records` takes with piece ``k``: ``pos`` not below the end of piece ``k - 1``,
+        and below the end of piece ``k`` except for the last piece, which also takes any row after the body (so
+        :func:`records` raises for it as on a local read). With no piece, window 0 is every row."""
+        ends = [sp["line0"] + sp["n_lines"] for sp, _g in self._pieces]
+        if not 0 <= k < max(1, len(ends)):
+            raise ValueError(f"piece {k}: the archive has {len(ends)} pieces")
+        filt = []
+        if k > 0:
+            filt.append(("pos", ">=", ends[k - 1]))
+        if k < len(ends) - 1:
+            filt.append(("pos", "<", ends[k]))
+        return pq.read_table(self.ep, columns=_EVENT_COLS, filters=filt or None)
+
+    def frames(self, k: int, ids=None):
+        """The frame rows of piece ``k`` (columns ``_FRAME_COLS``), in stored order, or None when the piece has no
+        row group to read. ``ids`` (sorted list): only the row groups whose ``id`` statistics can hold one of
+        them, and only their rows."""
+        groups = self._pieces[k][1]
+        if ids is not None:
+            groups = _groups_with(self.pf, groups, ids)
+        if not groups:
+            return None
+        t = self.pf.read_row_groups(groups, columns=_FRAME_COLS)
+        if ids is not None:
+            t = t.filter(pc.is_in(t.column("id"), value_set=pa.array(ids, pa.uint32())))
+        return t
+
+    def has_err(self) -> bool:
+        """True if the events table has an ``ERR`` row."""
+        t = pq.read_table(self.ep, columns=["rtype"], filters=[("rtype", "=", "ERR")])
+        return t.num_rows > 0
+
+    def first_record_us(self):
+        """The ``ts_us`` of the first timed row in file order (``ArchiveParser.start()``), or None."""
+        return A.first_record_us(self.out_dir, self.name, self.meta)
 
 
 def _groups_with(pf, groups: list, ids: list) -> list:
@@ -257,9 +314,18 @@ def _file_order(t: pa.Table, order: str) -> pa.Table:
     return t.sort_by([("ts_us", "ascending"), ("k", "ascending")]) if order == "k" else t.sort_by("line")
 
 
+_STATE_RES = (PT._VERSION_RE, PT._STARTTIME_RE, PT._COLUMNS_RE)
+
+
 def _sets_state(e) -> bool:
-    """True for a TRC comment line, which the parser reads for its state also with ``ids`` (``;$STARTTIME``)."""
-    return any(line.strip().startswith(";") for line in _text_lines(e["line_text"] or b""))
+    """True for a TRC line that changes the parser's state (``;$FILEVERSION``, ``;$STARTTIME``, ``;$COLUMNS``, as
+    :meth:`_TrcClock.text` matches them), which the parser reads also with ``ids``. Any other comment line (the
+    Android loggers write ``;   Bus 2: ...`` when a second adapter appears) changes nothing."""
+    for line in _text_lines(e["line_text"] or b""):
+        s = line.strip()
+        if s.startswith(";") and any(r.match(s) for r in _STATE_RES):
+            return True
+    return False
 
 
 class _Block:
@@ -296,15 +362,20 @@ class _Block:
                    self.ext[a:b].tolist(), self.dlc[a:b].tolist(), self.tx[a:b].tolist())
 
 
+def source_of(path):
+    """``path`` itself if it is a source (it has ``frames``), else a :class:`LocalSource` on it."""
+    return path if hasattr(path, "frames") else LocalSource(path)
+
+
 def records(path, *, absolute: bool = False, include_errors: bool = False, include_events: bool = False,
             ids=None, clock_ids=None, utc: bool = False):
-    """The records of ``parse_file()`` on the original log (see the module text). ``utc``: each record's time is its
-    row's ``ts_us`` as UTC epoch seconds (the records are those of the relative-time parse)."""
-    from .reader import segment_of
+    """The records of ``parse_file()`` on the original log (see the module text). ``path``: either file of an
+    archive pair, or a source (:class:`LocalSource`, ``canbench.archive.remote.RemoteSource``). ``utc``: each
+    record's time is its row's ``ts_us`` as UTC epoch seconds (the records are those of the relative-time parse)."""
     if utc and absolute:
         raise ValueError("utc and absolute are two meanings of time: ask for one")
-    out_dir, name = segment_of(path)
-    meta = A.read_meta(out_dir, name)
+    src = source_of(path)
+    name, meta = src.name, src.meta
     fmt = meta["format"]
     id_set, clock_set = id_filter_sets(ids, clock_ids)
     if fmt == "trc21":
@@ -312,8 +383,6 @@ def records(path, *, absolute: bool = False, include_errors: bool = False, inclu
     else:
         clock = _BmClock(absolute, include_errors, include_events, id_set, clock_set)
     clock.tb = meta["time_base"]
-    fp, ep = A.paths(out_dir, name)
-    pf = pq.ParquetFile(fp)
 
     def stamped(recs, ts_us):
         if utc and recs:
@@ -327,9 +396,9 @@ def records(path, *, absolute: bool = False, include_errors: bool = False, inclu
         yield from stamped(clock.text(line), None)
 
     ids_sorted = None if id_set is None else sorted(id_set)
-    evs = _events(ep)
+    evs = src.events()
     ev = next(evs, None)
-    for sp, groups in A._pieces(meta, pf):
+    for k, sp in enumerate(src.pieces()):
         end = sp["line0"] + sp["n_lines"]
         piece_all = []
         while ev is not None and ev["pos"] < end:
@@ -337,11 +406,11 @@ def records(path, *, absolute: bool = False, include_errors: bool = False, inclu
             ev = next(evs, None)
         # With ids, no line but a kept frame reaches the time base; a TRC comment line still sets the parser's state.
         piece_evs = piece_all if id_set is None else [e for e in piece_all if fmt == "trc21" and _sets_state(e)]
-        if ids_sorted is not None and not piece_evs:
-            groups = _groups_with(pf, groups, ids_sorted)
+        # Without such a line the id filter is pushed to the source (row groups pruned, rows filtered).
+        t = src.frames(k, ids_sorted if ids_sorted is not None and not piece_evs else None)
         pos = None
-        if groups:
-            t = _file_order(pf.read_row_groups(groups, columns=_FRAME_COLS), sp["order"])
+        if t is not None:
+            t = _file_order(t, sp["order"])
             if piece_evs:                                  # the line of each frame row, before any id filter
                 if sp["order"] == "line":
                     pos = t.column("line").to_numpy(zero_copy_only=False).astype(np.int64)
@@ -428,9 +497,3 @@ def _picked(blk: _Block, keep: list, ts: list, utc: bool):
         n = int(blk.length[i])
         yield CANFrame(int(blk.ts_us[i]) / 1e6 if utc else s, int(blk.id[i]), blk.blob[8 * i: 8 * i + n],
                        int(blk.chan[i]), bool(blk.ext[i]), int(blk.dlc[i]), bool(blk.tx[i]))
-
-
-def has_err(out_dir, name) -> bool:
-    """True if the segment has a BUSMASTER ``ERR`` line."""
-    t = pq.read_table(A.paths(out_dir, name)[1], columns=["rtype"], filters=[("rtype", "=", "ERR")])
-    return t.num_rows > 0

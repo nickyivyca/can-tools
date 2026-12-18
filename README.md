@@ -256,6 +256,10 @@ canbench/
                  direct.py (needs numpy): since 2026-12-15 (plan step 8) parse_file() on an archive builds the
                  records from the columns, about 6x the text parse, no temp file; via_text=True keeps the
                  rebuild path
+                 remote.py: since 2026-12-17 (plan step 9) the remote archive as a log format:
+                 parse_file("canarchive://<vehicle>/<log name>") with every option, list_logs() of path-like
+                 ArchiveLog objects, over one ssh connection per process (CANARCHIVE_SSH, CANARCHIVE_SSH_KEY) or a
+                 local server (CANARCHIVE_LOCAL); serve() is the server loop, the resolver is the caller's
   gui/           PyQt logger GUI                          (Phase 2)
   passthrough.py two-dongle bridge                        (Phase 2)
   profiles.py    vehicle-profile .ini loader              (Phase 2)

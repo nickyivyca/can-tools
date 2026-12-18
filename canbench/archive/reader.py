@@ -48,6 +48,14 @@ def segment_of(path) -> tuple[Path, str]:
                      f"(<name>.frames.parquet / <name>.events.parquet)")
 
 
+def start_at(ts_us) -> CaptureStart | None:
+    """The ``CaptureStart`` of an archive whose first timed row has ``ts_us`` (None: no timed row)."""
+    if ts_us is None:
+        return None
+    wall = datetime(1970, 1, 1) + timedelta(microseconds=ts_us)
+    return CaptureStart(ts_us / 1e6, "utc", wall, None, "archive first record")
+
+
 class ArchiveParser(BaseParser):
     """A ``canbench.parsers`` parser for an archive pair. :func:`canbench.parsers.detect_format` returns it for a
     Parquet file (by its magic bytes)."""
@@ -61,16 +69,7 @@ class ArchiveParser(BaseParser):
         given), basis ``utc``: ``replay`` places a segment's first record at its start. Reads up to the first
         timed line only."""
         from . import parquet as A
-        out_dir, name = segment_of(path)
-        walk = A.walk(out_dir, name)
-        try:
-            ts = next((row["ts_us"] for _p, _k, row in walk if row["ts_us"] is not None), None)
-        finally:
-            walk.close()
-        if ts is None:
-            return None
-        wall = datetime(1970, 1, 1) + timedelta(microseconds=ts)
-        return CaptureStart(ts / 1e6, "utc", wall, None, "archive first record")
+        return start_at(A.first_record_us(*segment_of(path)))
 
     def parse_file(self, path, *, absolute: bool = False, include_errors: bool = False,
                    include_events: bool = False, mark_inferred_errors: bool = False, ids=None, clock_ids=None,
@@ -84,9 +83,7 @@ class ArchiveParser(BaseParser):
         from . import parquet as A
         if not via_text:
             from . import direct as D
-            out_dir, name = segment_of(path)
-            meta = A.read_meta(out_dir, name)
-            yield from _direct(D, path, out_dir, name, meta, absolute=absolute, include_errors=include_errors,
+            yield from _direct(D, D.LocalSource(path), absolute=absolute, include_errors=include_errors,
                                include_events=include_events, mark_inferred_errors=mark_inferred_errors,
                                ids=ids, clock_ids=clock_ids, utc=utc)
             return
@@ -140,10 +137,11 @@ class ArchiveParser(BaseParser):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _direct(D, path, out_dir, name, meta, *, mark_inferred_errors, **opts):
-    """The direct reader's records, with ``mark_inferred_errors`` applied as the rebuild path applies it."""
+def _direct(D, src, *, mark_inferred_errors, **opts):
+    """The direct reader's records from the source ``src`` (local or remote), with ``mark_inferred_errors`` applied
+    as the rebuild path applies it."""
     marked = None
-    if mark_inferred_errors and meta["format"] == "busmaster":
+    if mark_inferred_errors and src.meta["format"] == "busmaster":
         from ..parsers.busmaster import channel_adapters
         from ..parsers.inferred_errors import INFERRED_ERROR_IDS, marker_for
         from . import parquet as A
@@ -151,13 +149,13 @@ def _direct(D, path, out_dir, name, meta, *, mark_inferred_errors, **opts):
         def first_pass():
             # The rule reads the error frames and the frames of its ids. Any ERR line ends its pass, so the first
             # error frame stands for all of them; then the frames of its ids.
-            if D.has_err(out_dir, name):
+            if src.has_err():
                 yield CANFrame(0.0, 0, b"", 0, False, 0, is_error=True)
                 return
-            yield from D.records(path, include_errors=True, ids=INFERRED_ERROR_IDS)
-        marked = marker_for(channel_adapters(text=A._s2b(meta["header"]).decode("utf-8", errors="replace")),
+            yield from D.records(src, include_errors=True, ids=INFERRED_ERROR_IDS)
+        marked = marker_for(channel_adapters(text=A._s2b(src.meta["header"]).decode("utf-8", errors="replace")),
                             first_pass)
-    recs = D.records(path, **opts)
+    recs = D.records(src, **opts)
     if marked is None:
         yield from recs
         return

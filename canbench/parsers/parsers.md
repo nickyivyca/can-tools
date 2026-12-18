@@ -44,6 +44,19 @@ the archive metadata) and `utc` (each row's `ts_us`) behave as on the text. This
 archive passed. No temp file. About 1.07 M frames/s on a 52 MB TRC log against 0.18 M for the text parse (2026-12-15,
 one Linux desktop).
 
+**The remote archive, `canarchive://` (2026-12-17, plan step 9, `canbench.archive.remote`):**
+`parse_file("canarchive://<vehicle>/<original log name>")` reads a log from a remote archive with every option above,
+and gives the records of the same archive read locally: the server sends the piece's columns (Arrow IPC, zstd), and
+the client builds the records with the same direct reader. The forms `Path()` makes of the name
+(`canarchive:/v/x.trc`, `canarchive:\v\x.trc`) work too. `detect_format()` knows the name by its prefix and opens
+no connection. `list_logs("canarchive://<vehicle>", pattern, first_us=, last_us=)` gives `ArchiveLog` objects
+(path-like: `name`, `stem`, `suffix`, `size`, `session`, `first_us`, `last_us`, `start_us`, `info`, `stat()`), which
+`parse_file()`, `capture_start()` and `Path()` take; `start()` of a listed log needs no request. `ids` go to the
+server unless the piece has a line that sets the parser's state. Nothing is written on the client; `via_text` and
+`tmp_dir` raise `NotImplementedError`. Configuration: `CANARCHIVE_SSH` (`user@host`), `CANARCHIVE_SSH_KEY`,
+`CANARCHIVE_SSH_OPTS`, or `CANARCHIVE_LOCAL` (the server command, no ssh). Protocol and server loop:
+`canbench/archive/remote.py`.
+
 **The rebuild path** (`ArchiveParser().parse_file(path, via_text=True)`, kept for the tests to compare): it
 rebuilds the text into a temp file and runs the original format's parser on it (removed when the parse ends, also on
 an early stop or an exception), about half the text parse's speed. The parsers set `line_no`, the raw line of the

@@ -394,7 +394,8 @@ def convert(src, out_dir, name, *, start_us=None, start_reason=None, first_us=No
             "start_written": tb["start_written"], "start_corrected_us": tb["start_corrected_us"],
             "start_reason": tb["start_reason"], "style": style, "source_sha256": src_sha,
             "source_size": src_size, "text_sha256": text_sha, "frames_path": str(fp), "events_path": str(ep),
-            "frames_bytes": fp.stat().st_size, "events_bytes": ep.stat().st_size}
+            "frames_bytes": fp.stat().st_size, "events_bytes": ep.stat().st_size,
+            "first_record_us": first_record_us(out_dir, name, meta)}
 
 
 # ------------------------------------------------------------------ read back
@@ -447,6 +448,17 @@ def _iter_events(ep):
     pf = pq.ParquetFile(ep)
     for b in pf.iter_batches(batch_size=SLICE_ROWS):
         yield from b.to_pylist()
+
+
+def first_record_us(out_dir, name, meta: dict | None = None):
+    """The ``ts_us`` of the first row in file order that has one (frame or event), or None: the instant
+    ``ArchiveParser.start()`` gives. It is not ``first_ts_us`` of :func:`convert`, the smallest ``ts_us``, when the
+    file order is not time order. Reads up to that row (one piece at most)."""
+    w = walk(out_dir, name, meta)
+    try:
+        return next((row["ts_us"] for _p, _k, row in w if row["ts_us"] is not None), None)
+    finally:
+        w.close()
 
 
 def walk(out_dir, name, meta: dict | None = None):
